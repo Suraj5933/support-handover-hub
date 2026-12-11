@@ -107,7 +107,7 @@ function getRelativeDateKey(offsetDays, timeZone = 'Asia/Kolkata') {
 function cleanEmailBodyText(raw) {
   return String(raw || '')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?</script>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')

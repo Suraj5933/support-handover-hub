@@ -20,12 +20,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Shield,
-  Check
+  Check,
+  MessageSquare,
+  AlertCircle
 } from 'lucide-react';
-
-// ============================================================================
-// CONSTANTS & TIMEZONE UTILITIES
-// ============================================================================
 
 const TIMEZONES = [
   'Asia/Kolkata',
@@ -46,6 +44,8 @@ const STORAGE_KEYS = {
   REPORT_HISTORY: 'support_handover_report_history_v2',
   SYNC_LOGS: 'support_handover_sync_logs_v2'
 };
+
+const LEGACY_SAMPLE_TASK_IDS = new Set(['OT-101', 'OT-102']);
 
 function toDateKeyInTZ(dateInput, timeZone = 'Asia/Kolkata') {
   if (!dateInput) return '';
@@ -106,8 +106,10 @@ function getRelativeDateKey(offsetDays, timeZone = 'Asia/Kolkata') {
 
 function cleanEmailBodyText(raw) {
   return String(raw || '')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(new RegExp('<' + 'style[\\s\\S]*?<' + '/style>', 'gi'), ' ')
+    .replace(new RegExp('<' + 'script[\\s\\S]*?<' + '/script>', 'gi'), ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
@@ -115,13 +117,16 @@ function cleanEmailBodyText(raw) {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
+    .replace(/&#x27;/gi, "'")
     .replace(/[a-z]\\:\*\s*\{[^}]*\}/gi, ' ')
     .replace(/\.shape\s*\{[^}]*\}/gi, ' ')
     .replace(
-      /External Email Warning\s*This email originated outside the organization\s*\.?\s*Do not click links or open attachments unless you trust the sender\.?/gi,
+      /External Email Warning\s*[:\-]?\s*This email originated outside the organization\.?\s*(?:Do not click links or open attachments unless you trust the sender\.?)?/gi,
       ' '
     )
-    .replace(/\s+/g, ' ')
+    .replace(/CAUTION:\s*This email originated from outside[^.\n]*\.?/gi, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
     .trim();
 }
 
@@ -134,6 +139,122 @@ function sanitizePlainText(text) {
     .replace(/\u2022/g, '-')
     .replace(/\u2192/g, '->')
     .replace(/\u00A0/g, ' ');
+}
+
+function stripEmailBoilerplate(raw) {
+  let text = sanitizePlainText(cleanEmailBodyText(raw));
+  if (!text) return '';
+
+  const threadSplitPatterns = [
+    /\n\s*-----Original Message-----/i,
+    /\n\s*On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[\s\S]{0,120}?wrote:/i,
+    /\n\s*From:\s+[^\n]+\n\s*Sent:/i,
+    /\n\s*________________________________/i
+  ];
+  for (const pat of threadSplitPatterns) {
+    const match = text.match(pat);
+    if (match && match.index > 20) {
+      text = text.slice(0, match.index);
+    }
+  }
+
+  const sigSplitPatterns = [
+    /\n\s*(?:thanks\s*(?:&|and)\s*regards|warm\s*regards|best\s*regards|kind\s*regards|regards|sincerely|cheers|thank\s*you)\s*,?\s*(?:\n|$)/i,
+    /\n\s*sent from my\s+/i,
+    /\n\s*this e-?mail and any attachments/i,
+    /\n\s*confidentiality notice/i
+  ];
+  for (const pat of sigSplitPatterns) {
+    const match = text.match(pat);
+    if (match && match.index > 15) {
+      text = text.slice(0, match.index);
+    }
+  }
+
+  const lines = text
+    .split('\n')
+    .map((l) => l.replace(/^[-*]\s*/, '').trim())
+    .filter((l) => {
+      if (!l || l.length < 4) return false;
+      if (/^(hi|hello|hey|dear|greetings)\b[^.!?:]{0,60}[,!:]?$/i.test(l)) return false;
+      if (/^(thank you|thanks)\s+(for|so much|a lot)?\s*(reaching out|contacting|writing|your email|your patience|the update|getting back)[^.]*\.?$/i.test(l)) return false;
+      if (/^(hope (you are|this email finds you) (doing )?well|greetings of the day)[^.]*\.?$/i.test(l)) return false;
+      if (/^(please (feel free|do not hesitate|let us know|let me know)|if you have any (further )?(questions|queries|concerns)|should you need any)[^.]*\.?$/i.test(l)) return false;
+      if (/^(awaiting your (response|reply|confirmation)|looking forward to hearing from you)[^.]*\.?$/i.test(l)) return false;
+      if (/^best\s*regards|^warm\s*regards|^kind\s*regards|^regards|^thanks\s*(&|and)\s*regards|^imocha support|^support team$/i.test(l)) return false;
+      return true;
+    });
+
+  return lines.join('\n').trim();
+}
+
+function toHandoverVoice(rawSentence) {
+  let s = String(rawSentence || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+
+  s = s.replace(/^(?:hi|hello|dear)\s+[A-Za-z0-9._\s-]{1,35}[,!]\s*/i, '');
+  s = s.replace(/^(?:thank you|thanks)\s+for\s+(?:reaching out|contacting us|your patience|sharing the details|getting back to us)[.!,\s]*/i, '');
+  s = s.replace(/^(?:we apologize for the inconvenience(?: caused)?|sorry for the inconvenience)[.!,\s]*/i, '');
+
+  const replacements = [
+    [/^i(?:'ve| have)\s+/i, ''],
+    [/^we(?:'ve| have)\s+/i, ''],
+    [/^i\s+(checked|verified|reviewed|shared|updated|enabled|reset|initiated|triggered|escalated|confirmed|identified|resolved|published|added|removed|granted|forwarded|sent|provided|investigated|configured|cloned|tested)\b/i, '$1'],
+    [/^we\s+(checked|verified|reviewed|shared|updated|enabled|reset|initiated|triggered|escalated|confirmed|identified|resolved|published|added|removed|granted|forwarded|sent|provided|investigated|configured|cloned|tested)\b/i, '$1'],
+    [/^i am\s+/i, ''],
+    [/^we are\s+/i, ''],
+    [/^please\s+(check|verify|confirm|share|provide|send|try|use|download|install|open|coordinate|contact|reach out|reset|clear|allow|enable|wait)\b/i, 'Advised to $1'],
+    [/^kindly\s+(check|verify|confirm|share|provide|send|try|use|download|install|open|coordinate|contact|reach out|reset|clear|allow|enable|wait)\b/i, 'Advised to $1'],
+    [/^could you please\s+([^?]+)\??/i, 'Requested the requester to $1.'],
+    [/^can you please\s+([^?]+)\??/i, 'Requested the requester to $1.'],
+    [/^i will\s+/i, 'Will '],
+    [/^we will\s+/i, 'Will '],
+    [/\byour (inbox|spam|junk|email|screenshot|screenshots|registered email|candidate id|internal it|test administrator|account administrator)/gi, 'their $1'],
+    [/\byour\s+(assessment|test|link|browser|camera|webcam|internet|network|system|role|access)/gi, 'the $1']
+  ];
+
+  for (const [pat, rep] of replacements) {
+    s = s.replace(pat, rep);
+  }
+
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s || s.length < 10) return '';
+  s = s.charAt(0).toUpperCase() + s.slice(1);
+  if (!/[.!?]$/.test(s)) s += '.';
+  return s;
+}
+
+function extractSentencesFromText(rawText, maxSentences = 5, useHandoverVoice = false) {
+  const cleaned = stripEmailBoilerplate(rawText);
+  if (!cleaned) return [];
+
+  const chunks = cleaned
+    .split(/\n+|(?<=[.!?])\s+(?=[A-Z0-9#])/)
+    .map((c) => c.trim())
+    .filter((c) => {
+      if (c.length < 12) return false;
+      if (/^https?:\/\/\S+$/i.test(c)) return false;
+      if (/^(let me know|let us know|feel free|please let us know|please reach out|do let us know|have a (great|nice|good) day)/i.test(c)) return false;
+      if (/^(if you (still )?(face|encounter|have) any (further )?(issues|questions|concerns|queries))/i.test(c)) return false;
+      return true;
+    });
+
+  const seen = new Set();
+  const out = [];
+  for (const raw of chunks) {
+    let item = useHandoverVoice ? toHandoverVoice(raw) : raw.replace(/\s+/g, ' ').trim();
+    if (!item || item.length < 12) continue;
+    if (item.length > 260) {
+      item = `${item.slice(0, 257).replace(/\s+\S*$/, '')}...`;
+    }
+    if (!/[.!?]$/.test(item)) item += '.';
+    const normKey = item.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 50);
+    if (seen.has(normKey)) continue;
+    seen.add(normKey);
+    out.push(item);
+    if (out.length >= maxSentences) break;
+  }
+  return out;
 }
 
 function copyToClipboard(text) {
@@ -166,10 +287,6 @@ function copyToClipboard(text) {
   return copied;
 }
 
-// ============================================================================
-// INITIAL SAMPLE DATA (DYNAMICALLY DATED FOR TODAY)
-// ============================================================================
-
 function createInitialTickets() {
   const now = new Date();
   const isoToday = (hoursAgo) => new Date(now.getTime() - hoursAgo * 3600 * 1000).toISOString();
@@ -191,15 +308,35 @@ function createInitialTickets() {
       lastAgentReplyAt: isoToday(1.5),
       resolvedAt: null,
       resolvedBy: null,
-      engineeringEscalated: true,
-      engineeringStatus: 'Resolved and communicated to the client.',
+      engineeringEscalated: false,
+      engineeringStatus: '',
       needsFollowUp: true,
+      detailsFetched: true,
+      isDemoSample: true,
       description:
         'Client reported being unable to access or download the personality assessment report for Candidate ID 14521351 despite successful assessment completion.',
       l1Investigation: [
         'Verified that the assessment status was marked as Complete and score was available.',
         'Identified that the PDF report had not been generated for Candidate ID 14521351.',
         'Coordinated with Engineering team; PDF generation fixed and requested client to verify accessibility.'
+      ],
+      messages: [
+        {
+          id: 'M-1',
+          author: 'hr.ops@wfp.org',
+          isAgent: false,
+          isPrivate: false,
+          createdAt: isoYesterday,
+          body: 'We are unable to access or download the personality assessment PDF report for Candidate ID 14521351 even though the assessment shows Complete.'
+        },
+        {
+          id: 'M-2',
+          author: 'Suraj Khade',
+          isAgent: true,
+          isPrivate: false,
+          createdAt: isoToday(1.5),
+          body: 'We verified the assessment status is marked Complete with score available. The PDF report generation issue has now been fixed with the Engineering team. Please verify accessibility from your end and confirm.'
+        }
       ],
       nextAction: 'Await client confirmation regarding accessibility of the resolved personality assessment report.',
       statusHistory: [
@@ -216,7 +353,7 @@ function createInitialTickets() {
     {
       id: 'BD-47018',
       ticketNumber: '47018',
-      subject: 'UNICEF - Assessment Access and Score Reports (Programme Associate, G-6)',
+      subject: 'Assessment Access and Score Reports (Programme Associate, G-6)',
       organization: 'UNICEF',
       status: 'Solved',
       rawStatus: 'Solved',
@@ -231,13 +368,25 @@ function createInitialTickets() {
       engineeringEscalated: false,
       engineeringStatus: '',
       needsFollowUp: false,
+      detailsFetched: true,
+      isDemoSample: true,
       description:
-        'Client requested full access to assessments created by a former employee (Programme Associate, G-6 and Programme Associate, G-6 part two). Shared both assessments with full access and score reports.',
+        'Client requested full access to assessments created by a former employee (Programme Associate, G-6 and Programme Associate, G-6 part two).',
       l1Investigation: [
         'Located both matching assessments and confirmed ownership transfer approval.',
-        'Granted full access permissions and verified score report visibility.'
+        'Shared both assessments with full access permissions and verified score report visibility.'
       ],
-      nextAction: 'None - Completed and confirmed.',
+      messages: [
+        {
+          id: 'M-3',
+          author: 'Suraj Khade',
+          isAgent: true,
+          isPrivate: false,
+          createdAt: isoToday(2),
+          body: 'We located both G-6 assessments and granted full access permissions along with score report visibility.'
+        }
+      ],
+      nextAction: 'Completed.',
       statusHistory: [
         {
           fromStatus: 'InProgress with Support',
@@ -252,7 +401,7 @@ function createInitialTickets() {
     {
       id: 'BD-46986',
       ticketNumber: '46986',
-      subject: 'UNICEF - Assessment Ended 30 Minutes Before Allocated Duration (SBC & Gender, NO-3)',
+      subject: 'Assessment Ended 30 Minutes Before Allocated Duration (SBC & Gender, NO-3)',
       organization: 'UNICEF',
       status: 'Open',
       rawStatus: 'InProgress with Support',
@@ -265,14 +414,26 @@ function createInitialTickets() {
       resolvedAt: null,
       resolvedBy: null,
       engineeringEscalated: true,
-      engineeringStatus: 'Pending from Engineering team.',
+      engineeringStatus: 'Escalated to Engineering; backend timestamp RCA pending.',
       needsFollowUp: true,
+      detailsFetched: true,
+      isDemoSample: true,
       description:
-        'Candidate reported assessment session closed at 5:02 PM instead of expected 5:32 PM (configured duration 180 mins, started 2:32 PM), resulting in 30 minutes lost (also reported on #46984).',
+        'Candidate reported assessment session closed at 5:02 PM instead of expected 5:32 PM (configured duration 180 mins, started 2:32 PM), resulting in 30 minutes lost.',
       l1Investigation: [
-        'Verified assessment was submitted and recorded in the system.',
+        'Verified the assessment was submitted and recorded in the system.',
         'Escalated to Engineering to validate backend session timestamps, timer logs, and auto-submit triggers.',
-        'Informed candidate regarding Engineering escalation.'
+        'Informed the candidate regarding the Engineering escalation.'
+      ],
+      messages: [
+        {
+          id: 'M-4',
+          author: 'Suraj Khade',
+          isAgent: true,
+          isPrivate: false,
+          createdAt: isoToday(1),
+          body: 'We verified the assessment submission in the system and escalated this timer discrepancy to our Engineering team to review backend session timestamps and auto-submit triggers.'
+        }
       ],
       nextAction: 'Follow up with Engineering on backend timer RCA and update candidate.',
       statusHistory: [
@@ -285,166 +446,9 @@ function createInitialTickets() {
         }
       ],
       auditTrail: []
-    },
-    {
-      id: 'BD-47025',
-      ticketNumber: '47025',
-      subject: 'WFP - Reviewer Password Reset (grace.awino@wfp.org)',
-      organization: 'WFP',
-      status: 'Waiting',
-      rawStatus: 'Waiting for Customer',
-      priority: 'Normal',
-      assignee: 'Suraj Khade',
-      requester: 'recruitment.wfp@wfp.org',
-      createdAt: isoToday(4),
-      updatedAt: isoToday(3),
-      lastAgentReplyAt: isoToday(3),
-      resolvedAt: null,
-      resolvedBy: null,
-      engineeringEscalated: false,
-      engineeringStatus: '',
-      needsFollowUp: false,
-      description:
-        'Client reported reviewer grace.awino@wfp.org could not reset credentials. Triggered password reset email and asked client to check inbox and spam/junk folder.',
-      l1Investigation: ['Triggered password reset email from admin panel and replied to requester.'],
-      nextAction: 'Monitor WFP reviewer password reset confirmation.',
-      statusHistory: [
-        {
-          fromStatus: 'InProgress with Support',
-          toStatus: 'Waiting for Customer',
-          changedBy: 'Suraj Khade',
-          changedAt: isoToday(3),
-          note: 'Triggered password reset link and notified client.'
-        }
-      ],
-      auditTrail: []
-    },
-    {
-      id: 'BD-47031',
-      ticketNumber: '47031',
-      subject: 'WFP - Candidate Assessment Reattempt Due to Internet Drop (JR127143)',
-      organization: 'WFP',
-      status: 'Open',
-      rawStatus: 'InProgress with Support',
-      priority: 'High',
-      assignee: 'Suraj Khade',
-      requester: 'assessment.ops@wfp.org',
-      createdAt: isoToday(3.5),
-      updatedAt: isoToday(0.8),
-      lastAgentReplyAt: isoToday(0.8),
-      resolvedAt: null,
-      resolvedBy: null,
-      engineeringEscalated: false,
-      engineeringStatus: '',
-      needsFollowUp: true,
-      description:
-        'Candidate lost internet connectivity during assessment and could not resume with the original link. Informed client that a reattempt is required and requested confirmation to enable.',
-      l1Investigation: ['Checked session logs; confirmed connection drop prevented resumption on original token.'],
-      nextAction: 'Await client approval to enable assessment reattempt.',
-      statusHistory: [
-        {
-          fromStatus: 'Open',
-          toStatus: 'InProgress with Support',
-          changedBy: 'Suraj Khade',
-          changedAt: isoToday(0.8),
-          note: 'Replied requesting client confirmation for candidate reattempt.'
-        }
-      ],
-      auditTrail: []
-    },
-    {
-      id: 'BD-47039',
-      ticketNumber: '47039',
-      subject: 'WFP - Incorrect Assessment Timer Beyond 120 Mins (JR127136 - Ndjamena Chad)',
-      organization: 'WFP',
-      status: 'Open',
-      rawStatus: 'InProgress with Support',
-      priority: 'High',
-      assignee: 'Suraj Khade',
-      requester: 'chad.hr@wfp.org',
-      createdAt: isoToday(2.5),
-      updatedAt: isoToday(0.5),
-      lastAgentReplyAt: isoToday(0.5),
-      resolvedAt: null,
-      resolvedBy: null,
-      engineeringEscalated: false,
-      engineeringStatus: '',
-      needsFollowUp: true,
-      description:
-        'Client reported a candidate continued beyond configured 120-minute duration with timer showing ~1h 50m remaining. Requested impacted Candidate IDs to investigate.',
-      l1Investigation: ['Reviewed JR127136 configuration (120 mins); requested specific Candidate IDs from client.'],
-      nextAction: 'Collect impacted Candidate IDs from client and verify timer logs.',
-      statusHistory: [
-        {
-          fromStatus: 'Open',
-          toStatus: 'InProgress with Support',
-          changedBy: 'Suraj Khade',
-          changedAt: isoToday(0.5),
-          note: 'Requested impacted Candidate IDs from client.'
-        }
-      ],
-      auditTrail: []
-    },
-    {
-      id: 'BD-46995',
-      ticketNumber: '46995',
-      subject: 'Asyad - Clone Assessment Request for Weekend Drive',
-      organization: 'Asyad',
-      status: 'Open',
-      rawStatus: 'InProgress with Support',
-      priority: 'Normal',
-      assignee: 'Akanksha',
-      requester: 'ta@asyad.om',
-      createdAt: isoYesterday,
-      updatedAt: isoYesterday,
-      lastAgentReplyAt: null,
-      resolvedAt: null,
-      resolvedBy: null,
-      engineeringEscalated: false,
-      engineeringStatus: '',
-      needsFollowUp: false,
-      description: 'Customer requested cloning of existing technical assessment into new Business Unit.',
-      l1Investigation: [],
-      nextAction: 'Complete test clone per Asyad internal support guide.',
-      statusHistory: [],
-      auditTrail: []
     }
   ];
 }
-
-const INITIAL_OUTLOOK_TASKS = [
-  {
-    id: 'OT-101',
-    subject: 'Asyad: Test Clone Request Process (Internal Support Guide)',
-    senderName: 'Akanksha (CS Team)',
-    organization: 'Asyad',
-    receivedAt: new Date().toISOString(),
-    assignedAgent: 'Suraj Khade',
-    status: 'Completed',
-    linkedTicket: '46995',
-    taskSummary:
-      'Received Asyad Test Clone Request Process guide from Akanksha and circulated within Support team to prevent weekend delays.',
-    nextAction: 'Follow defined cloning and BU access-sharing process.',
-    includeInHandover: true
-  },
-  {
-    id: 'OT-102',
-    subject: 'Review Duplicate Candidate Report Files - WFP',
-    senderName: 'WFP Assessment Desk',
-    organization: 'WFP',
-    receivedAt: new Date().toISOString(),
-    assignedAgent: 'Suraj Khade',
-    status: 'Pending',
-    linkedTicket: '47012',
-    taskSummary: 'Review duplicate candidate report files and share corrected PDF reports with client.',
-    nextAction: 'Verify deduplicated PDFs and email client.',
-    includeInHandover: true
-  }
-];
-
-// ============================================================================
-// CORE ANALYTICS & AGENT-MODIFICATION ENGINE
-// ============================================================================
 
 function normalizeStatus(raw) {
   const s = String(raw || '').toLowerCase();
@@ -476,33 +480,71 @@ function isKeyInRange(key, startKey, endKey) {
   return key >= startKey && key <= endKey;
 }
 
+function agentNamesMatch(a, b) {
+  const na = String(a || '').toLowerCase().trim();
+  const nb = String(b || '').toLowerCase().trim();
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const firstA = na.split(/[\s.@]+/)[0];
+  const firstB = nb.split(/[\s.@]+/)[0];
+  return firstA.length >= 4 && firstA === firstB && (na.includes(firstB) || nb.includes(firstA));
+}
+
 function getAgentModificationDetails(ticket, bounds, timeZone, agentFilter = 'ALL') {
   const actions = [];
-  let modifier = ticket.assignee && ticket.assignee !== 'Unassigned' ? ticket.assignee : '';
+  let modifier = '';
   let latestNote = '';
+  const todayAgentMessages = [];
+  const todayPrivateNotes = [];
+  const todayCustomerMessages = [];
+
+  const msgs = Array.isArray(ticket.messages) ? ticket.messages : [];
+  for (const m of msgs) {
+    const mKey = toDateKeyInTZ(m.createdAt, timeZone);
+    if (!isKeyInRange(mKey, bounds.startKey, bounds.endKey)) continue;
+
+    if (m.isAgent) {
+      const author = m.author || (ticket.assignee !== 'Unassigned' ? ticket.assignee : '');
+      if (agentFilter !== 'ALL') {
+        const matchesAuthor = author && agentNamesMatch(author, agentFilter);
+        const matchesAssignee = !m.author && agentNamesMatch(ticket.assignee, agentFilter);
+        if (!matchesAuthor && !matchesAssignee) continue;
+      }
+      if (!modifier && author) modifier = author;
+      if (m.isPrivate) {
+        todayPrivateNotes.push(m);
+        if (!actions.includes('Internal Note')) actions.push('Internal Note');
+      } else {
+        todayAgentMessages.push(m);
+        if (!actions.includes('Replied')) actions.push('Replied');
+      }
+    } else {
+      todayCustomerMessages.push(m);
+    }
+  }
 
   const historyEntries = Array.isArray(ticket.statusHistory) ? ticket.statusHistory : [];
   for (const h of historyEntries) {
     const hKey = toDateKeyInTZ(h.changedAt, timeZone);
     if (!isKeyInRange(hKey, bounds.startKey, bounds.endKey)) continue;
-    const actor = h.changedBy || modifier || 'Support Agent';
-    if (agentFilter !== 'ALL' && actor !== agentFilter) continue;
-    modifier = actor;
+    const actor = h.changedBy || (ticket.assignee !== 'Unassigned' ? ticket.assignee : '');
+    if (agentFilter !== 'ALL' && !agentNamesMatch(actor, agentFilter)) continue;
+    if (!modifier && actor) modifier = actor;
     if (h.toStatus && h.fromStatus !== h.toStatus) {
       actions.push(`Status -> ${h.toStatus}`);
     }
-    if (h.note) {
-      actions.push('Replied');
+    if (h.note && !/^status updated to|^agent replied and updated/i.test(h.note)) {
+      if (!actions.includes('Replied')) actions.push('Replied');
       latestNote = h.note;
     }
   }
 
-  if (ticket.lastAgentReplyAt) {
+  if (actions.length === 0 && ticket.lastAgentReplyAt) {
     const replyKey = toDateKeyInTZ(ticket.lastAgentReplyAt, timeZone);
     if (isKeyInRange(replyKey, bounds.startKey, bounds.endKey)) {
-      if (agentFilter === 'ALL' || ticket.assignee === agentFilter) {
-        if (!actions.includes('Replied')) actions.push('Replied');
-        if (!modifier) modifier = ticket.assignee || 'Support Agent';
+      if (agentFilter === 'ALL' || agentNamesMatch(ticket.assignee, agentFilter)) {
+        actions.push('Replied');
+        modifier = modifier || ticket.assignee || 'Support Agent';
       }
     }
   }
@@ -516,7 +558,7 @@ function getAgentModificationDetails(ticket, bounds, timeZone, agentFilter = 'AL
       hasAgent &&
       isKeyInRange(updKey, bounds.startKey, bounds.endKey) &&
       updatedMs - createdMs > 60 * 1000 &&
-      (agentFilter === 'ALL' || ticket.assignee === agentFilter)
+      (agentFilter === 'ALL' || agentNamesMatch(ticket.assignee, agentFilter))
     ) {
       modifier = ticket.assignee;
       actions.push(`Updated (${ticket.rawStatus || ticket.status})`);
@@ -527,8 +569,11 @@ function getAgentModificationDetails(ticket, bounds, timeZone, agentFilter = 'AL
   return {
     modified: uniqueActions.length > 0,
     actions: uniqueActions,
-    modifier: modifier || 'Support Agent',
-    latestNote
+    modifier: modifier || (ticket.assignee !== 'Unassigned' ? ticket.assignee : 'Support Agent'),
+    latestNote,
+    todayAgentMessages,
+    todayPrivateNotes,
+    todayCustomerMessages
   };
 }
 
@@ -560,114 +605,27 @@ function isImportantWaitingTicket(ticket) {
 function cleanTicketHeadline(ticket) {
   const subj = cleanEmailBodyText(sanitizePlainText(ticket.subject || ''));
   if (subj && !/^ticket\s*#?\d+$/i.test(subj)) {
-    return subj;
+    return subj.replace(/\s+/g, ' ').trim();
   }
-  const desc = cleanEmailBodyText(sanitizePlainText(ticket.description || ''));
+  const desc = stripEmailBoilerplate(ticket.description || '');
   if (desc && desc !== 'Synced from BoldDesk API') {
-    return desc.split('.')[0].slice(0, 110);
+    return desc.split(/[.\n]/)[0].slice(0, 110).trim();
   }
   return `Ticket #${ticket.ticketNumber}`;
 }
 
-function cleanTechReason(ticket) {
-  if (Array.isArray(ticket.l1Investigation) && ticket.l1Investigation.length > 0) {
-    return sanitizePlainText(ticket.l1Investigation.join(' '));
-  }
-  const desc = cleanEmailBodyText(sanitizePlainText(ticket.description || ''));
-  if (desc && desc !== 'Synced from BoldDesk API' && desc.toLowerCase() !== String(ticket.subject || '').toLowerCase()) {
-    return desc.slice(0, 180);
-  }
-  const next = sanitizePlainText(ticket.nextAction || '').trim();
-  if (next && !next.toLowerCase().startsWith('follow up on #')) {
-    return next;
-  }
-  return `${cleanTicketHeadline(ticket)} - pushed to Tech bucket for backend/engineering investigation.`;
-}
-
-function summarizeTicketThemes(modifiedEntries) {
-  if (modifiedEntries.length === 0) {
-    return [
-      'Monitored incoming support queue and reviewed pending client and candidate queries.'
-    ];
-  }
-
-  const solvedCount = modifiedEntries.filter(
-    ({ ticket: t }) => t.status === 'Solved' || t.status === 'Closed'
-  ).length;
-  const activeCount = modifiedEntries.length - solvedCount;
-
-  const statusSummaryParts = [];
-  if (solvedCount > 0) statusSummaryParts.push(`resolved ${solvedCount}`);
-  if (activeCount > 0) statusSummaryParts.push(`replied/updated ${activeCount}`);
-
-  const lines = [
-    `Worked on ${modifiedEntries.length} support ${
-      modifiedEntries.length === 1 ? 'ticket' : 'tickets'
-    }${statusSummaryParts.length > 0 ? ` (${statusSummaryParts.join(', ')})` : ''} and addressed customer queries and ongoing issues.`
-  ];
-
-  const buckets = {
-    access: false,
-    technical: false,
-    reportsAndReviewers: false,
-    configAndLogin: false
-  };
-
-  for (const { ticket: t } of modifiedEntries) {
-    const text = `${t.subject || ''} ${cleanEmailBodyText(t.description || '')}`.toLowerCase();
-    if (
-      /(access|publish|invite|link|reattempt|retake|expired|enroll|unable to attend|cannot take)/.test(
-        text
-      )
-    ) {
-      buckets.access = true;
-    }
-    if (
-      /(camera|face|photo|timer|duration|shut down|terminated|black screen|disconnect|internet|browser|seb|safe assessment|typing|technical|hitch)/.test(
-        text
-      )
-    ) {
-      buckets.technical = true;
-    }
-    if (
-      /(report|pdf|score|reviewer|password|reset|duplicate|assigned reports)/.test(text)
-    ) {
-      buckets.reportsAndReviewers = true;
-    }
-    if (
-      /(login|slug|domain|sso|auth|notification|email|clone|setting|label)/.test(text)
-    ) {
-      buckets.configAndLogin = true;
-    }
-  }
-
-  if (buckets.access) {
-    lines.push(
-      'Assisted customers and candidates with assessment access, invite publishing, and reattempt/retake requests.'
-    );
-  }
-  if (buckets.technical) {
-    lines.push(
-      'Investigated assessment technical concerns including camera/face detection, timer discrepancies, Safe Assessment Browser requirements, and session interruptions.'
-    );
-  }
-  if (buckets.reportsAndReviewers) {
-    lines.push(
-      'Coordinated updates regarding score/PDF report visibility, reviewer access, password resets, and reviewer assignments.'
-    );
-  }
-  if (buckets.configAndLogin) {
-    lines.push(
-      'Followed up on configuration and account queries related to login access, custom slugs/domains, assessment settings, and email notifications.'
-    );
-  }
-
-  return lines;
+function formatOrgPrefixedTitle(ticket) {
+  const org = String(ticket.organization || '').trim();
+  const headline = cleanTicketHeadline(ticket);
+  const meaningfulOrg = org && !['client', 'general', 'unknown', 'default', 'n/a', '-'].includes(org.toLowerCase());
+  if (!meaningfulOrg) return headline;
+  if (headline.toLowerCase().startsWith(org.toLowerCase())) return headline;
+  return `${org} - ${headline}`;
 }
 
 function computeAnalytics(tickets, bounds, timeZone, agentFilter = 'ALL') {
   const filtered =
-    agentFilter === 'ALL' ? tickets : tickets.filter((t) => t.assignee === agentFilter);
+    agentFilter === 'ALL' ? tickets : tickets.filter((t) => agentNamesMatch(t.assignee, agentFilter));
 
   const inProgressSupportTickets = filtered.filter(isInProgressWithSupport);
   const currentlyOpen = filtered.filter((t) => t.status === 'Open').length;
@@ -678,11 +636,13 @@ function computeAnalytics(tickets, bounds, timeZone, agentFilter = 'ALL') {
   let solvedToday = 0;
   let modifiedTodayCount = 0;
 
-  for (const t of filtered) {
-    if (isKeyInRange(toDateKeyInTZ(t.createdAt, timeZone), bounds.startKey, bounds.endKey)) {
+  for (const t of tickets) {
+    const inScopeAssignee = agentFilter === 'ALL' || agentNamesMatch(t.assignee, agentFilter);
+    if (inScopeAssignee && isKeyInRange(toDateKeyInTZ(t.createdAt, timeZone), bounds.startKey, bounds.endKey)) {
       receivedToday += 1;
     }
     if (
+      inScopeAssignee &&
       (t.status === 'Solved' || t.status === 'Closed') &&
       isKeyInRange(toDateKeyInTZ(t.resolvedAt || t.updatedAt, timeZone), bounds.startKey, bounds.endKey)
     ) {
@@ -706,6 +666,125 @@ function computeAnalytics(tickets, bounds, timeZone, agentFilter = 'ALL') {
   };
 }
 
+function buildTicketHandoverLines(entry, styleMode = 'detailed') {
+  const { ticket: t, mod } = entry;
+  const title = formatOrgPrefixedTitle(t);
+  const statusLabel = t.rawStatus || t.status;
+  const lines = [];
+
+  const descSentences = extractSentencesFromText(
+    t.description && t.description !== 'Synced from BoldDesk API' ? t.description : '',
+    2,
+    false
+  );
+  const custSentences =
+    mod.todayCustomerMessages.length > 0
+      ? extractSentencesFromText(
+          mod.todayCustomerMessages[mod.todayCustomerMessages.length - 1].body,
+          1,
+          false
+        )
+      : [];
+
+  const agentBullets = [];
+  if (mod.todayAgentMessages.length > 0) {
+    const recentAgent = mod.todayAgentMessages.slice(-2);
+    for (const m of recentAgent) {
+      extractSentencesFromText(m.body, styleMode === 'compact' ? 2 : 4, true).forEach((s) =>
+        agentBullets.push(s)
+      );
+    }
+  }
+  if (mod.todayPrivateNotes.length > 0) {
+    const latestNote = mod.todayPrivateNotes[mod.todayPrivateNotes.length - 1];
+    extractSentencesFromText(latestNote.body, 2, true).forEach((s) =>
+      agentBullets.push(`Internal note: ${s}`)
+    );
+  }
+  if (agentBullets.length === 0 && Array.isArray(t.l1Investigation) && t.l1Investigation.length > 0) {
+    t.l1Investigation.slice(0, styleMode === 'compact' ? 2 : 4).forEach((s) => agentBullets.push(s));
+  }
+  if (agentBullets.length === 0 && mod.latestNote) {
+    extractSentencesFromText(mod.latestNote, 2, true).forEach((s) => agentBullets.push(s));
+  }
+
+  const seen = new Set();
+  const cleanBullets = [];
+  for (const b of agentBullets) {
+    const key = b.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 45);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    cleanBullets.push(b);
+  }
+
+  const issueIntro = descSentences[0] || custSentences[0] || '';
+  const hasRealContent = cleanBullets.length > 0 || issueIntro.length > 0;
+
+  if (styleMode === 'compact') {
+    const summaryParts = [];
+    if (issueIntro) summaryParts.push(issueIntro);
+    if (cleanBullets.length > 0) {
+      summaryParts.push(...cleanBullets.slice(0, 2));
+    } else if (!issueIntro) {
+      summaryParts.push(`Updated ticket (${mod.actions.join(', ')}); current status: ${statusLabel}.`);
+    }
+    lines.push(`- ${title} (#${t.ticketNumber}): ${summaryParts.join(' ')}`);
+    return lines;
+  }
+
+  if (issueIntro && cleanBullets.length > 0) {
+    lines.push(`- ${title} (#${t.ticketNumber}): ${issueIntro}`);
+    cleanBullets.slice(0, 5).forEach((b) => lines.push(`  - ${b}`));
+    if (t.status === 'Solved' || t.status === 'Closed' || t.status === 'Waiting') {
+      lines.push(`  - Current status: ${statusLabel}.`);
+    }
+  } else if (cleanBullets.length > 0) {
+    lines.push(`- ${title} (#${t.ticketNumber}): ${cleanBullets[0]}`);
+    cleanBullets.slice(1, 5).forEach((b) => lines.push(`  - ${b}`));
+    if (t.status === 'Solved' || t.status === 'Closed' || t.status === 'Waiting') {
+      lines.push(`  - Current status: ${statusLabel}.`);
+    }
+  } else if (issueIntro) {
+    lines.push(
+      `- ${title} (#${t.ticketNumber}): ${issueIntro} (${mod.actions.join(', ')}; Status: ${statusLabel}.)`
+    );
+  } else if (!hasRealContent) {
+    lines.push(
+      `- ${title} (#${t.ticketNumber}): ${mod.actions.join(', ')} (Current status: ${statusLabel}. Fetch replies to include full thread details.)`
+    );
+  }
+
+  return lines;
+}
+
+function buildEngineeringSectionLines(ticket, mod) {
+  const title = formatOrgPrefixedTitle(ticket);
+  const lines = [`${title} (#${ticket.ticketNumber})`];
+  if (ticket.requester && ticket.requester !== 'client@imocha.io') {
+    lines.push(`- Requester / Candidate: ${ticket.requester}`);
+  }
+  const issueText =
+    extractSentencesFromText(ticket.description || '', 2, false).join(' ') || cleanTicketHeadline(ticket);
+  lines.push(`- Issue: ${issueText}`);
+
+  const findings = [];
+  if (Array.isArray(ticket.l1Investigation) && ticket.l1Investigation.length > 0) {
+    findings.push(...ticket.l1Investigation);
+  } else if (mod && mod.todayPrivateNotes.length > 0) {
+    findings.push(...extractSentencesFromText(mod.todayPrivateNotes[mod.todayPrivateNotes.length - 1].body, 4, true));
+  } else if (mod && mod.todayAgentMessages.length > 0) {
+    findings.push(...extractSentencesFromText(mod.todayAgentMessages[mod.todayAgentMessages.length - 1].body, 3, true));
+  }
+
+  if (findings.length > 0) {
+    lines.push('L1 Investigation Findings:');
+    findings.slice(0, 5).forEach((f) => lines.push(`- ${f}`));
+  }
+
+  lines.push(`Status: ${ticket.engineeringStatus || ticket.rawStatus || 'Pending Engineering investigation.'}`);
+  return lines;
+}
+
 function buildHandoverReport({
   tickets,
   outlookTasks,
@@ -715,7 +794,8 @@ function buildHandoverReport({
   selectedAgent = '',
   loginTime = '09:30 AM IST',
   logoutTime = '',
-  importantNotes = ''
+  importantNotes = '',
+  styleMode = 'detailed'
 }) {
   const agentFilter = scope === 'AGENT' && selectedAgent ? selectedAgent : 'ALL';
   const reportDateLabel = formatHumanDateInTZ(
@@ -728,83 +808,135 @@ function buildHandoverReport({
       ticket: t,
       mod: getAgentModificationDetails(t, bounds, timeZone, agentFilter)
     }))
-    .filter((entry) => entry.mod.modified);
+    .filter((entry) => entry.mod.modified)
+    .sort((a, b) => new Date(b.ticket.updatedAt || 0) - new Date(a.ticket.updatedAt || 0));
 
-  const ticketUpdateLines = summarizeTicketThemes(modifiedEntries);
+  const engEntries = modifiedEntries.filter(({ ticket: t }) => isTechBucketTicket(t));
+  const normalEntries = modifiedEntries.filter(({ ticket: t }) => !isTechBucketTicket(t));
 
-  const activeOutlookTasks = outlookTasks.filter((ot) => {
+  const extraEngTickets = tickets
+    .filter(
+      (t) =>
+        isTechBucketTicket(t) &&
+        t.status !== 'Solved' &&
+        t.status !== 'Closed' &&
+        (agentFilter === 'ALL' || agentNamesMatch(t.assignee, agentFilter)) &&
+        !engEntries.some((e) => e.ticket.id === t.id)
+    )
+    .map((t) => ({
+      ticket: t,
+      mod: getAgentModificationDetails(t, bounds, timeZone, agentFilter)
+    }));
+  const allEngEntries = [...engEntries, ...extraEngTickets];
+
+  const ticketUpdateLines = [];
+  if (normalEntries.length > 0) {
+    normalEntries.forEach((entry) => {
+      ticketUpdateLines.push(...buildTicketHandoverLines(entry, styleMode));
+    });
+  } else if (modifiedEntries.length === 0) {
+    ticketUpdateLines.push(
+      `- No ticket replies or status updates were recorded for ${
+        agentFilter === 'ALL' ? 'the team' : selectedAgent
+      } on ${reportDateLabel}.`
+    );
+  }
+
+  const datedTasks = outlookTasks.filter((ot) => {
     if (!ot.includeInHandover) return false;
-    if (agentFilter !== 'ALL' && ot.assignedAgent !== agentFilter) return false;
-    return true;
+    if (agentFilter !== 'ALL' && !agentNamesMatch(ot.assignedAgent, agentFilter)) return false;
+    const taskKey = toDateKeyInTZ(ot.receivedAt, timeZone);
+    return isKeyInRange(taskKey, bounds.startKey, bounds.endKey);
   });
 
   const activityLines = [];
-  activeOutlookTasks.forEach((ot) => {
+  datedTasks.forEach((ot) => {
     const summary = cleanEmailBodyText(sanitizePlainText(ot.taskSummary || ot.subject));
-    if (summary) activityLines.push(summary);
+    if (summary) activityLines.push(`- ${summary}`);
   });
   if (importantNotes.trim()) {
     importantNotes
       .split('\n')
-      .map((l) => l.replace(/^[-*•]\s*/, '').trim())
+      .map((l) => l.replace(/^[-*]\s*/, '').trim())
       .filter(Boolean)
-      .forEach((l) => activityLines.push(l));
-  }
-  if (activityLines.length === 0) {
-    activityLines.push(
-      'Monitored the InProgress with Support queue, coordinated client updates, and ensured timely shift handover documentation.'
-    );
+      .forEach((l) => activityLines.push(`- ${l}`));
   }
 
-  const techTickets = tickets.filter((t) => {
-    if (!isTechBucketTicket(t)) return false;
-    if (agentFilter !== 'ALL' && t.assignee !== agentFilter) return false;
-    return true;
+  const pendingFollowUpLines = [];
+  const followUpTicketIds = new Set();
+
+  tickets.forEach((t) => {
+    if (agentFilter !== 'ALL' && !agentNamesMatch(t.assignee, agentFilter)) return;
+    if (isTechBucketTicket(t) && t.status !== 'Solved' && t.status !== 'Closed') {
+      followUpTicketIds.add(t.id);
+      pendingFollowUpLines.push(
+        `- Follow up with Engineering regarding ${formatOrgPrefixedTitle(t)} (#${t.ticketNumber}).`
+      );
+      return;
+    }
+    if (isImportantWaitingTicket(t)) {
+      followUpTicketIds.add(t.id);
+      const customNext = sanitizePlainText(t.nextAction || '').trim();
+      const note =
+        customNext && !customNext.toLowerCase().startsWith('follow up on #')
+          ? customNext
+          : 'Awaiting client response / follow-up required.';
+      pendingFollowUpLines.push(
+        `- #${t.ticketNumber} (${formatOrgPrefixedTitle(t)}): ${note}`
+      );
+    }
   });
 
-  const importantWaiting = tickets.filter((t) => {
-    if (agentFilter !== 'ALL' && t.assignee !== agentFilter) return false;
-    return isImportantWaitingTicket(t);
+  tickets.forEach((t) => {
+    if (followUpTicketIds.has(t.id)) return;
+    if (agentFilter !== 'ALL' && !agentNamesMatch(t.assignee, agentFilter)) return;
+    if (!isInProgressWithSupport(t)) return;
+    const customNext = sanitizePlainText(t.nextAction || '').trim();
+    const note =
+      customNext && !customNext.toLowerCase().startsWith('follow up on #')
+        ? customNext
+        : 'Pending review / response from Support.';
+    pendingFollowUpLines.push(`- #${t.ticketNumber} (${formatOrgPrefixedTitle(t)}): ${note}`);
   });
 
-  const pendingTasks = activeOutlookTasks.filter((ot) => ot.status !== 'Completed');
+  datedTasks
+    .filter((ot) => ot.status !== 'Completed')
+    .forEach((ot) => {
+      pendingFollowUpLines.push(`- ${sanitizePlainText(ot.nextAction || ot.subject)}`);
+    });
+
   const headerScopeNote = scope === 'AGENT' && selectedAgent ? ` (${selectedAgent})` : '';
-
   const sections = [
     'Hi Team,',
-    `Please find my daily shift handover update below (${reportDateLabel}${headerScopeNote}):`,
+    `Daily Work Report / Shift Handover - ${reportDateLabel}${headerScopeNote}`,
     '',
     `Log in Time: ${loginTime || 'Not specified'}`,
-    '',
-    '1. Ticket Updates:',
-    ...ticketUpdateLines,
-    '',
-    '2. Important Activities:',
-    ...activityLines
+    ''
   ];
 
-  if (techTickets.length > 0) {
-    sections.push(
-      '',
-      '3. Pushed to Tech / Engineering Bucket:',
-      ...techTickets.map((t) => `#${t.ticketNumber} - ${cleanTechReason(t)}`)
-    );
+  let sectionNum = 1;
+  if (ticketUpdateLines.length > 0) {
+    sections.push(`${sectionNum}. Ticket Updates / Work Completed`, ...ticketUpdateLines);
+    sectionNum += 1;
   }
 
-  if (importantWaiting.length > 0 || pendingTasks.length > 0) {
-    const nextSectionNum = techTickets.length > 0 ? '4' : '3';
-    const followUpLines = [
-      ...importantWaiting.map((t) => {
-        const customNext = sanitizePlainText(t.nextAction || '').trim();
-        const note =
-          customNext && !customNext.toLowerCase().startsWith('follow up on #')
-            ? customNext
-            : 'Important follow-up required with client.';
-        return `#${t.ticketNumber} (${cleanTicketHeadline(t)}): ${note}`;
-      }),
-      ...pendingTasks.map((ot) => sanitizePlainText(ot.nextAction || ot.subject))
-    ];
-    sections.push('', `${nextSectionNum}. Important Follow-ups / Next Shift Action:`, ...followUpLines);
+  if (allEngEntries.length > 0) {
+    sections.push('', `${sectionNum}. Engineering Raised`);
+    allEngEntries.forEach(({ ticket: t, mod }, idx) => {
+      if (idx > 0) sections.push('');
+      sections.push(...buildEngineeringSectionLines(t, mod));
+    });
+    sectionNum += 1;
+  }
+
+  if (activityLines.length > 0) {
+    sections.push('', `${sectionNum}. Important Activities`, ...activityLines);
+    sectionNum += 1;
+  }
+
+  if (pendingFollowUpLines.length > 0) {
+    sections.push('', `${sectionNum}. Pending Follow-ups`, ...pendingFollowUpLines);
+    sectionNum += 1;
   }
 
   sections.push('', `Log out: ${logoutTime.trim() || 'In Progress'}`);
@@ -812,9 +944,107 @@ function buildHandoverReport({
   return sanitizePlainText(sections.join('\n'));
 }
 
-// ============================================================================
-// CSV PARSER & BOLDDESK API NORMALIZER
-// ============================================================================
+function buildGeminiHandoverPrompt({
+  modifiedEntries,
+  engEntries,
+  activityLines,
+  pendingLines,
+  reportDateLabel,
+  agentLabel,
+  loginTime,
+  logoutTime,
+  styleMode
+}) {
+  const ticketFacts = modifiedEntries.map(({ ticket: t, mod }) => {
+    const publicReplies = mod.todayAgentMessages
+      .slice(-3)
+      .map((m) => stripEmailBoilerplate(m.body))
+      .filter(Boolean)
+      .join(' | ');
+    const privateNotes = mod.todayPrivateNotes
+      .slice(-2)
+      .map((m) => stripEmailBoilerplate(m.body))
+      .filter(Boolean)
+      .join(' | ');
+    const customerMsgs = mod.todayCustomerMessages
+      .slice(-2)
+      .map((m) => stripEmailBoilerplate(m.body))
+      .filter(Boolean)
+      .join(' | ');
+
+    return [
+      `Ticket #${t.ticketNumber}`,
+      `Client/Org: ${t.organization}`,
+      `Subject: ${t.subject}`,
+      `Requester: ${t.requester}`,
+      `Current Status: ${t.rawStatus || t.status}`,
+      `Priority: ${t.priority}`,
+      `Actions Today: ${mod.actions.join(', ')}`,
+      `Escalated to Engineering: ${isTechBucketTicket(t) ? 'Yes' : 'No'}`,
+      `Issue Description: ${stripEmailBoilerplate(t.description || '').slice(0, 500)}`,
+      customerMsgs ? `Customer Message Today: ${customerMsgs.slice(0, 500)}` : '',
+      publicReplies ? `Agent Reply Today (by ${mod.modifier}): ${publicReplies.slice(0, 800)}` : '',
+      privateNotes ? `Internal Note Today: ${privateNotes.slice(0, 500)}` : ''
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
+
+  const engFacts = engEntries.map(
+    ({ ticket: t }) =>
+      `#${t.ticketNumber} | ${t.organization} - ${t.subject} | Status: ${t.engineeringStatus || t.rawStatus} | Detail: ${stripEmailBoilerplate(t.description || '').slice(0, 400)}`
+  );
+
+  return `You are writing a daily L1 Customer Support shift handover report for iMocha.
+Write strictly in plain text (NO markdown bold **, NO code fences, NO invented facts, NO fake items, and DO NOT include any "Pending Ticket: X" count line!).
+
+Match this exact tone and structure:
+Hi Team,
+Daily Work Report / Shift Handover - ${reportDateLabel}${agentLabel ? ` (${agentLabel})` : ''}
+
+Log in Time: ${loginTime || 'Not specified'}
+
+1. Ticket Updates / Work Completed
+- [Client/Org] - [Short Clear Topic]: [Specific factual description of what the client/candidate reported and what was done.]
+  - [Specific L1 investigation finding, verification step, or exact email/action taken.]
+  - [Exact advice shared or resolution status.]
+
+2. Engineering Raised (ONLY include if Engineering escalations exist below)
+[Client/Org] - [Issue Title] (#[TicketNumber])
+- Requester / Candidate: [email if available]
+- Issue: [concise issue]
+L1 Investigation Findings:
+- [factual finding]
+Status: [status]
+
+3. Important Activities (ONLY include if activities exist below)
+- [activity]
+
+4. Pending Follow-ups (ONLY include if follow-ups exist below)
+- [specific follow-up per ticket]
+
+Log out: ${logoutTime.trim() || 'In Progress'}
+
+Style preference: ${styleMode === 'compact' ? 'Concise (1 short paragraph per ticket).' : 'Detailed (topic line plus concise indented sub-bullets for checks/findings/actions).'}
+Strict Rules:
+- Summarize ONLY the real tickets and activities listed below. Do NOT invent tasks, candidate names, test IDs, or metrics.
+- Write in clean professional past tense ("Reviewed...", "Verified...", "Clarified...", "Advised...", "Initiated...").
+- Strip email pleasantries and signatures.
+- Preserve exact ticket numbers, candidate emails, test IDs, and timestamps from the facts.
+
+=== REAL TICKETS WORKED ON TODAY (${modifiedEntries.length}) ===
+${ticketFacts.length > 0 ? ticketFacts.join('\n\n---\n\n') : 'None'}
+
+=== ENGINEERING / TECH ESCALATIONS ===
+${engFacts.length > 0 ? engFacts.join('\n') : 'None'}
+
+=== IMPORTANT ACTIVITIES / MANUAL NOTES ===
+${activityLines.length > 0 ? activityLines.join('\n') : 'None'}
+
+=== PENDING / FOLLOW-UP ITEMS ===
+${pendingLines.length > 0 ? pendingLines.join('\n') : 'None'}
+`;
+}
 
 function parseCSV(text) {
   const rows = [];
@@ -884,13 +1114,13 @@ function mapBoldDeskApiTicket(raw) {
     raw.organization ||
     'Client';
   const createdAt = raw.createdOn || raw.createdAt || raw.created_at || new Date().toISOString();
-  const updatedAt = raw.lastUpdatedOn || raw.updatedOn || raw.updatedAt || createdAt;
+  const updatedAt = raw.lastUpdatedOn || raw.lastModifiedOn || raw.updatedOn || raw.updatedAt || createdAt;
   const lastReplyAt = raw.lastRepliedOn || raw.lastAgentReplyOn || raw.lastReplyAt || null;
   const priority = raw.priority?.name || raw.priorityName || (typeof raw.priority === 'string' ? raw.priority : 'Normal');
-  const cleanSubject = cleanEmailBodyText(raw.subject || raw.title || raw.ticketSubject || `Ticket #${ticketNum}`);
-  const plainDesc = cleanEmailBodyText(
-    raw.description || raw.plainTextDescription || raw.shortDescription || raw.lastMessage?.description || ''
-  ).slice(0, 320);
+  const cleanSubject = cleanEmailBodyText(raw.subject || raw.title || raw.ticketSubject || `Ticket #${ticketNum}`).replace(/\s+/g, ' ');
+  const plainDesc = stripEmailBoilerplate(
+    raw.descriptionText || raw.plainTextDescription || raw.description || raw.shortDescription || raw.lastMessage?.description || ''
+  ).slice(0, 800);
 
   const inferredHistory = [];
   if (new Date(updatedAt).getTime() - new Date(createdAt).getTime() > 60 * 1000 && assignee !== 'Unassigned') {
@@ -922,7 +1152,7 @@ function mapBoldDeskApiTicket(raw) {
     rawStatus,
     priority,
     assignee,
-    requester: raw.requester?.email || raw.requesterEmail || 'client@imocha.io',
+    requester: raw.requester?.email || raw.requester?.name || raw.requesterEmail || '',
     createdAt,
     updatedAt,
     lastAgentReplyAt: lastReplyAt || (inferredHistory.length > 0 ? updatedAt : null),
@@ -931,7 +1161,9 @@ function mapBoldDeskApiTicket(raw) {
     engineeringEscalated: techDetected,
     engineeringStatus: techDetected ? 'Pending from Tech / Engineering team.' : '',
     needsFollowUp: highPriority,
+    detailsFetched: false,
     description: plainDesc,
+    messages: [],
     l1Investigation: [],
     nextAction:
       normStatus === 'Solved' || normStatus === 'Closed'
@@ -942,15 +1174,208 @@ function mapBoldDeskApiTicket(raw) {
   };
 }
 
-// ============================================================================
-// MAIN APPLICATION COMPONENT
-// ============================================================================
+function mapBoldDeskMessage(msg, fallbackAssignee = '') {
+  const isPrivate = Boolean(
+    msg.isPrivate ||
+      msg.isInternal ||
+      msg.messageType === 2 ||
+      msg.messageType === 'PrivateNote' ||
+      String(msg.type || '').toLowerCase().includes('private') ||
+      String(msg.type || '').toLowerCase().includes('internal') ||
+      msg.isPublic === false
+  );
+  const isCustomer =
+    msg.isUpdatedByCustomer === true ||
+    msg.isAgent === false ||
+    String(msg.createdBy?.role || '').toLowerCase() === 'contact';
+  const isAgent = !isCustomer || isPrivate || msg.isAgent === true;
+
+  const author =
+    msg.createdBy?.name ||
+    msg.updatedBy?.name ||
+    msg.agent?.name ||
+    msg.user?.name ||
+    msg.fromEmail ||
+    msg.senderName ||
+    (isAgent ? fallbackAssignee : '');
+
+  const rawBody =
+    msg.descriptionText ||
+    msg.plainTextDescription ||
+    msg.description ||
+    msg.message ||
+    msg.body ||
+    msg.htmlBody ||
+    '';
+
+  return {
+    id: String(msg.id || msg.messageId || `${Date.now()}-${Math.random()}`),
+    author: String(author || '').trim(),
+    isAgent,
+    isPrivate,
+    createdAt: msg.createdOn || msg.updatedOn || msg.createdAt || new Date().toISOString(),
+    body: cleanEmailBodyText(rawBody).slice(0, 1500)
+  };
+}
+
+async function fetchBoldDeskJson(endpoint, apiKey, proxyUrl) {
+  const proxyPrefix = (proxyUrl || '').trim().replace(/\/+$/, '');
+  const fetchUrl = proxyPrefix
+    ? `${proxyPrefix}/proxy?url=${encodeURIComponent(endpoint)}`
+    : endpoint;
+  const res = await fetch(fetchUrl, {
+    method: 'GET',
+    headers: { 'x-api-key': apiKey, Accept: 'application/json' }
+  });
+  if (!res.ok) return null;
+  return res.json().catch(() => null);
+}
+
+async function enrichTicketsWithDetailsAndMessages({
+  ticketsList,
+  targetTicketNumbers,
+  baseUrl,
+  apiKey,
+  proxyUrl,
+  onProgress
+}) {
+  const cleanBase = (baseUrl || '').trim().replace(/\/+$/, '');
+  if (!cleanBase || !apiKey) return ticketsList;
+
+  const targets = new Set(targetTicketNumbers.slice(0, 40));
+  const updatedMap = new Map(ticketsList.map((t) => [t.ticketNumber, { ...t }]));
+  const ids = Array.from(targets);
+
+  const BATCH_SIZE = 5;
+  for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+    const batch = ids.slice(i, i + BATCH_SIZE);
+    if (onProgress) onProgress(`Fetching ticket replies (${Math.min(i + batch.length, ids.length)}/${ids.length})...`);
+
+    await Promise.all(
+      batch.map(async (ticketNum) => {
+        const item = updatedMap.get(ticketNum);
+        if (!item) return;
+
+        try {
+          const dJson = await fetchBoldDeskJson(
+            `${cleanBase}/api/v1/tickets/${encodeURIComponent(ticketNum)}`,
+            apiKey,
+            proxyUrl
+          );
+          const detail = dJson?.result || dJson;
+          if (detail) {
+            if (detail.subject || detail.title) {
+              item.subject = cleanEmailBodyText(detail.subject || detail.title).replace(/\s+/g, ' ');
+            }
+            const cleanDesc = stripEmailBoilerplate(
+              detail.descriptionText || detail.plainTextDescription || detail.description || ''
+            ).slice(0, 900);
+            if (cleanDesc) item.description = cleanDesc;
+            if (detail.contactGroup?.name || detail.brand?.name || detail.company?.name) {
+              item.organization =
+                detail.contactGroup?.name || detail.brand?.name || detail.company?.name || item.organization;
+            }
+            if (detail.requester?.email || detail.requester?.name) {
+              item.requester = detail.requester?.email || detail.requester?.name;
+            }
+          }
+
+          let mJson = await fetchBoldDeskJson(
+            `${cleanBase}/api/v1/tickets/${encodeURIComponent(ticketNum)}/messages?perPage=50`,
+            apiKey,
+            proxyUrl
+          );
+          let rawMsgs = Array.isArray(mJson?.result)
+            ? mJson.result
+            : Array.isArray(mJson?.messages)
+            ? mJson.messages
+            : Array.isArray(mJson)
+            ? mJson
+            : [];
+
+          if (rawMsgs.length === 0) {
+            mJson = await fetchBoldDeskJson(
+              `${cleanBase}/api/v1/tickets/${encodeURIComponent(ticketNum)}/public-messages?perPage=50`,
+              apiKey,
+              proxyUrl
+            );
+            rawMsgs = Array.isArray(mJson?.result)
+              ? mJson.result
+              : Array.isArray(mJson?.messages)
+              ? mJson.messages
+              : Array.isArray(mJson)
+              ? mJson
+              : [];
+          }
+
+          if (rawMsgs.length > 0) {
+            const parsedMsgs = rawMsgs
+              .map((m) => mapBoldDeskMessage(m, item.assignee))
+              .filter((m) => m.body && m.body.length >= 4)
+              .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+            item.messages = parsedMsgs;
+
+            const lastAgentMsg = [...parsedMsgs].reverse().find((m) => m.isAgent && !m.isPrivate);
+            if (lastAgentMsg) {
+              item.lastAgentReplyAt = lastAgentMsg.createdAt;
+              if (item.assignee === 'Unassigned' && lastAgentMsg.author) {
+                item.assignee = lastAgentMsg.author;
+              }
+            }
+          }
+
+          const hJson = await fetchBoldDeskJson(
+            `${cleanBase}/api/v1/tickets/${encodeURIComponent(ticketNum)}/histories?perPage=30`,
+            apiKey,
+            proxyUrl
+          );
+          const rawHist = Array.isArray(hJson?.result)
+            ? hJson.result
+            : Array.isArray(hJson)
+            ? hJson
+            : [];
+          if (rawHist.length > 0) {
+            const parsedHist = rawHist
+              .map((h) => {
+                const actor =
+                  h.updatedBy?.name || h.createdBy?.name || h.user?.name || item.assignee || 'Support Agent';
+                const ts = h.createdOn || h.updatedOn || h.changedAt || item.updatedAt;
+                const fieldName = String(h.fieldName || h.field || '').toLowerCase();
+                if (fieldName.includes('status') || h.toStatus || h.newValue) {
+                  return {
+                    fromStatus: h.fromStatus || h.oldValue || 'Open',
+                    toStatus: h.toStatus || h.newValue || item.rawStatus,
+                    changedBy: actor,
+                    changedAt: ts,
+                    note: ''
+                  };
+                }
+                return null;
+              })
+              .filter(Boolean);
+            if (parsedHist.length > 0) {
+              item.statusHistory = parsedHist;
+            }
+          }
+
+          item.detailsFetched = true;
+        } catch {
+          // keep list-level fields
+        }
+      })
+    );
+  }
+
+  return Array.from(updatedMap.values());
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('handover');
   const [userRole, setUserRole] = useState('Administrator');
   const [timeZone, setTimeZone] = useState('Asia/Kolkata');
   const [toast, setToast] = useState(null);
+  const [serverAiAvailable, setServerAiAvailable] = useState(false);
 
   const [tickets, setTickets] = useState(() => createInitialTickets());
   const [selectedTicket, setSelectedTicket] = useState(null);
@@ -985,9 +1410,7 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.BOLDDESK_CFG, JSON.stringify(apiConfig));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [apiConfig]);
 
   const [teamsConfig, setTeamsConfig] = useState(() => {
@@ -1044,9 +1467,7 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.TEAMS_CFG, JSON.stringify(teamsConfig));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [teamsConfig]);
 
   useEffect(() => {
@@ -1069,10 +1490,7 @@ export default function App() {
         type: 'success'
       });
       setTimeout(() => setToast(null), 4000);
-      return;
-    }
-
-    if (authError) {
+    } else if (authError) {
       window.history.replaceState({}, document.title, window.location.pathname);
       setToast({ msg: `Entra ID Sign-In Notice: ${authError}`, type: 'error' });
       setTimeout(() => setToast(null), 5000);
@@ -1089,6 +1507,13 @@ export default function App() {
             graphChatId: data.defaultChatId || prev.graphChatId
           }));
         }
+      })
+      .catch(() => {});
+
+    fetch('/api/ai/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.configured) setServerAiAvailable(true);
       })
       .catch(() => {});
   }, []);
@@ -1115,26 +1540,23 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.OUTLOOK_CFG, JSON.stringify(outlookConfig));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [outlookConfig]);
 
   const [outlookTasks, setOutlookTasks] = useState(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.OUTLOOK_TASKS) || 'null');
-      return Array.isArray(saved) && saved.length > 0 ? saved : INITIAL_OUTLOOK_TASKS;
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.OUTLOOK_TASKS) || '[]');
+      if (!Array.isArray(saved)) return [];
+      return saved.filter((t) => t && !LEGACY_SAMPLE_TASK_IDS.has(t.id));
     } catch {
-      return INITIAL_OUTLOOK_TASKS;
+      return [];
     }
   });
 
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.OUTLOOK_TASKS, JSON.stringify(outlookTasks));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [outlookTasks]);
 
   const [shiftMeta, setShiftMeta] = useState(() => {
@@ -1144,14 +1566,16 @@ export default function App() {
         loginTime: saved.loginTime || '09:30 AM IST',
         logoutTime: saved.logoutTime || '',
         importantNotes: saved.importantNotes || '',
-        geminiApiKey: saved.geminiApiKey || ''
+        geminiApiKey: saved.geminiApiKey || '',
+        styleMode: saved.styleMode || 'detailed'
       };
     } catch {
       return {
         loginTime: '09:30 AM IST',
         logoutTime: '',
         importantNotes: '',
-        geminiApiKey: ''
+        geminiApiKey: '',
+        styleMode: 'detailed'
       };
     }
   });
@@ -1159,9 +1583,7 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.SHIFT_META, JSON.stringify(shiftMeta));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [shiftMeta]);
 
   const [reportHistory, setReportHistory] = useState(() => {
@@ -1183,17 +1605,13 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.REPORT_HISTORY, JSON.stringify(reportHistory));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [reportHistory]);
 
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.SYNC_LOGS, JSON.stringify(syncLogs));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [syncLogs]);
 
   const [datePreset, setDatePreset] = useState('Today');
@@ -1211,15 +1629,28 @@ export default function App() {
   );
 
   const allAgents = useMemo(() => {
-    const set = new Set(['Suraj Khade']);
+    const set = new Set();
     tickets.forEach((t) => {
       if (t.assignee && t.assignee !== 'Unassigned') set.add(t.assignee);
+      (t.messages || []).forEach((m) => {
+        if (m.isAgent && m.author) set.add(m.author);
+      });
+      (t.statusHistory || []).forEach((h) => {
+        if (h.changedBy && h.changedBy !== 'Support Agent') set.add(h.changedBy);
+      });
     });
     outlookTasks.forEach((ot) => {
       if (ot.assignedAgent && ot.assignedAgent !== 'Unassigned') set.add(ot.assignedAgent);
     });
-    return Array.from(set);
+    if (set.size === 0) set.add('Suraj Khade');
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [tickets, outlookTasks]);
+
+  useEffect(() => {
+    if (allAgents.length > 0 && !allAgents.includes(selectedAgent)) {
+      setSelectedAgent(allAgents[0]);
+    }
+  }, [allAgents, selectedAgent]);
 
   const analytics = useMemo(
     () => computeAnalytics(tickets, bounds, timeZone, 'ALL'),
@@ -1237,14 +1668,15 @@ export default function App() {
         selectedAgent,
         loginTime: shiftMeta.loginTime,
         logoutTime: shiftMeta.logoutTime,
-        importantNotes: shiftMeta.importantNotes
+        importantNotes: shiftMeta.importantNotes,
+        styleMode: shiftMeta.styleMode
       })
     );
   }, [tickets, outlookTasks, bounds, timeZone, handoverScope, selectedAgent, shiftMeta]);
 
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 3800);
+    setTimeout(() => setToast(null), 4000);
   };
 
   const launchOutlookTeamsBridge = (textToSend, scopeLabel = 'TEAM') => {
@@ -1312,11 +1744,18 @@ export default function App() {
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'tickets', label: 'Tickets', icon: Ticket, badge: tickets.length },
     { id: 'handover', label: 'Daily Handover', icon: FileText },
-    { id: 'outlook', label: 'Outlook Tasks', icon: Mail, badge: outlookTasks.filter((t) => t.status !== 'Completed').length },
+    {
+      id: 'outlook',
+      label: 'Activities & Tasks',
+      icon: Mail,
+      badge: outlookTasks.filter((t) => t.status !== 'Completed').length
+    },
     { id: 'history', label: 'Report History', icon: History, badge: reportHistory.length },
     { id: 'import', label: 'Import Data', icon: Upload },
     { id: 'integrations', label: 'Integrations', icon: Settings }
   ];
+
+  const hasOnlyDemoTickets = tickets.length > 0 && tickets.every((t) => t.isDemoSample);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col md:flex-row">
@@ -1369,7 +1808,13 @@ export default function App() {
           <div className="flex items-center justify-between text-slate-400">
             <span>BoldDesk Sync</span>
             <span className={apiConfig.connected ? 'text-emerald-400 font-semibold' : 'text-amber-400'}>
-              {apiConfig.connected ? 'Connected' : 'Sample / CSV'}
+              {apiConfig.connected && !hasOnlyDemoTickets ? 'Live Data' : 'Demo Preview'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-slate-400">
+            <span>Gemini AI</span>
+            <span className={serverAiAvailable || shiftMeta.geminiApiKey.trim() ? 'text-violet-400 font-semibold' : 'text-slate-500'}>
+              {serverAiAvailable ? 'Railway Ready' : shiftMeta.geminiApiKey.trim() ? 'Key Set' : 'Rule Engine'}
             </span>
           </div>
           <div className="flex items-center justify-between text-slate-400">
@@ -1453,7 +1898,7 @@ export default function App() {
 
         {toast && (
           <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 px-4 py-3 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-lg">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            <CheckCircle2 className={`w-4 h-4 ${toast.type === 'error' ? 'text-rose-400' : 'text-emerald-400'}`} />
             <span>{toast.msg}</span>
           </div>
         )}
@@ -1483,6 +1928,8 @@ export default function App() {
           {activeTab === 'handover' && (
             <DailyHandoverView
               tickets={tickets}
+              setTickets={setTickets}
+              hasOnlyDemoTickets={hasOnlyDemoTickets}
               outlookTasks={outlookTasks}
               bounds={bounds}
               timeZone={timeZone}
@@ -1493,6 +1940,8 @@ export default function App() {
               allAgents={allAgents}
               shiftMeta={shiftMeta}
               setShiftMeta={setShiftMeta}
+              serverAiAvailable={serverAiAvailable}
+              apiConfig={apiConfig}
               reportDraft={reportDraft}
               setReportDraft={setReportDraft}
               reportStatus={reportStatus}
@@ -1500,6 +1949,7 @@ export default function App() {
               teamsConfig={teamsConfig}
               onSendOutlookBridge={launchOutlookTeamsBridge}
               onOpenTeamsModal={() => setShowTeamsModal(true)}
+              onGoIntegrations={() => setActiveTab('integrations')}
               onSaveHistory={(entry) => {
                 setReportHistory((prev) => [entry, ...prev]);
                 showToast('Handover report archived in Report History');
@@ -1514,7 +1964,6 @@ export default function App() {
               setOutlookTasks={setOutlookTasks}
               allAgents={allAgents}
               outlookConfig={outlookConfig}
-              setOutlookConfig={setOutlookConfig}
               showToast={showToast}
             />
           )}
@@ -1538,7 +1987,6 @@ export default function App() {
 
           {activeTab === 'integrations' && (
             <IntegrationsView
-              userRole={userRole}
               timeZone={timeZone}
               setTimeZone={setTimeZone}
               apiConfig={apiConfig}
@@ -1548,7 +1996,10 @@ export default function App() {
               setTeamsConfig={setTeamsConfig}
               outlookConfig={outlookConfig}
               setOutlookConfig={setOutlookConfig}
-              setOutlookTasks={setOutlookTasks}
+              shiftMeta={shiftMeta}
+              setShiftMeta={setShiftMeta}
+              serverAiAvailable={serverAiAvailable}
+              bounds={bounds}
               onTestOutlookBridge={() =>
                 launchOutlookTeamsBridge(
                   `Daily Shift Handover - Connection Test\nTarget Group: ${teamsConfig.targetGroupName || 'Testing'}\nStatus: Outlook -> Teams Bridge is working!`,
@@ -1590,10 +2041,6 @@ export default function App() {
     </div>
   );
 }
-
-// ============================================================================
-// DASHBOARD VIEW
-// ============================================================================
 
 function DashboardView({
   analytics,
@@ -1753,10 +2200,6 @@ function DashboardView({
   );
 }
 
-// ============================================================================
-// TICKETS VIEW
-// ============================================================================
-
 function TicketsView({ tickets, bounds, timeZone, onSelectTicket }) {
   const PAGE_SIZE = 20;
   const [search, setSearch] = useState('');
@@ -1814,7 +2257,7 @@ function TicketsView({ tickets, bounds, timeZone, onSelectTicket }) {
         <div>
           <h1 className="text-xl font-bold text-slate-900">Synced Support Tickets ({tickets.length})</h1>
           <p className="text-xs text-slate-500">
-            Showing 20 tickets per page ({totalPages} {totalPages === 1 ? 'page' : 'pages'}). Click any ticket to inspect or update its summary.
+            Showing 20 tickets per page ({totalPages} {totalPages === 1 ? 'page' : 'pages'}). Click any ticket to inspect replies or update details.
           </p>
         </div>
       </div>
@@ -1878,7 +2321,14 @@ function TicketsView({ tickets, bounds, timeZone, onSelectTicket }) {
                     <td className="py-3 px-4 font-bold text-indigo-600">#{t.ticketNumber}</td>
                     <td className="py-3 px-4">
                       <div className="font-semibold text-slate-900 line-clamp-1">{t.subject}</div>
-                      <div className="text-[11px] text-slate-500">{t.organization}</div>
+                      <div className="text-[11px] text-slate-500 flex items-center gap-2">
+                        <span>{t.organization}</span>
+                        {t.messages?.length > 0 && (
+                          <span className="inline-flex items-center gap-0.5 text-indigo-600 font-medium">
+                            <MessageSquare className="w-3 h-3" /> {t.messages.length}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3 px-4">
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700">
@@ -1954,7 +2404,6 @@ function TicketsView({ tickets, bounds, timeZone, onSelectTicket }) {
                   type="button"
                   onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                   disabled={safePage <= 1}
-                  title="Previous Page"
                   className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
                 >
                   <ChevronLeft className="w-4 h-4" />
@@ -1963,7 +2412,6 @@ function TicketsView({ tickets, bounds, timeZone, onSelectTicket }) {
                   type="button"
                   onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                   disabled={safePage >= totalPages}
-                  title="Next Page"
                   className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
                 >
                   <ChevronRight className="w-4 h-4" />
@@ -1977,12 +2425,10 @@ function TicketsView({ tickets, bounds, timeZone, onSelectTicket }) {
   );
 }
 
-// ============================================================================
-// DAILY HANDOVER VIEW
-// ============================================================================
-
 function DailyHandoverView({
   tickets,
+  setTickets,
+  hasOnlyDemoTickets,
   outlookTasks,
   bounds,
   timeZone,
@@ -1993,6 +2439,8 @@ function DailyHandoverView({
   allAgents,
   shiftMeta,
   setShiftMeta,
+  serverAiAvailable,
+  apiConfig,
   reportDraft,
   setReportDraft,
   reportStatus,
@@ -2000,11 +2448,14 @@ function DailyHandoverView({
   teamsConfig,
   onSendOutlookBridge,
   onOpenTeamsModal,
+  onGoIntegrations,
   onSaveHistory,
   showToast
 }) {
   const SUMMARY_PAGE_SIZE = 20;
   const [polishing, setPolishing] = useState(false);
+  const [fetchingReplies, setFetchingReplies] = useState(false);
+  const [fetchProgress, setFetchProgress] = useState('');
   const [copiedState, setCopiedState] = useState(false);
   const [summaryPage, setSummaryPage] = useState(1);
 
@@ -2016,10 +2467,13 @@ function DailyHandoverView({
           ticket: t,
           mod: getAgentModificationDetails(t, bounds, timeZone, agentFilter)
         }))
-        .filter((entry) => entry.mod.modified),
+        .filter((entry) => entry.mod.modified)
+        .sort((a, b) => new Date(b.ticket.updatedAt || 0) - new Date(a.ticket.updatedAt || 0)),
     [tickets, bounds, timeZone, agentFilter]
   );
+
   const modifiedCount = modifiedEntries.length;
+  const detailsLoadedCount = modifiedEntries.filter((e) => e.ticket.detailsFetched).length;
 
   useEffect(() => {
     setSummaryPage(1);
@@ -2045,41 +2499,130 @@ function DailyHandoverView({
       selectedAgent,
       loginTime: shiftMeta.loginTime,
       logoutTime: shiftMeta.logoutTime,
-      importantNotes: shiftMeta.importantNotes
+      importantNotes: shiftMeta.importantNotes,
+      styleMode: shiftMeta.styleMode
     });
     setReportDraft(fresh);
-    showToast('Regenerated handover summary from agent-modified tickets');
+    showToast('Regenerated handover summary from actual ticket details');
+  };
+
+  const handleFetchRepliesForShift = async () => {
+    if (!apiConfig.apiKey.trim()) {
+      showToast('Add your BoldDesk API Key in Integrations first', 'error');
+      return;
+    }
+    const targetNums = modifiedEntries.map((e) => e.ticket.ticketNumber);
+    if (targetNums.length === 0) {
+      showToast('No modified tickets found for this date window', 'error');
+      return;
+    }
+
+    setFetchingReplies(true);
+    setFetchProgress(`Starting reply sync for ${targetNums.length} tickets...`);
+    try {
+      const enriched = await enrichTicketsWithDetailsAndMessages({
+        ticketsList: tickets,
+        targetTicketNumbers: targetNums,
+        baseUrl: apiConfig.baseUrl,
+        apiKey: apiConfig.apiKey,
+        proxyUrl: apiConfig.proxyUrl,
+        onProgress: setFetchProgress
+      });
+      setTickets(enriched);
+      showToast(`Loaded full replies & internal notes for ${Math.min(targetNums.length, 40)} tickets`);
+    } catch (err) {
+      showToast(err?.message || 'Failed to fetch ticket replies', 'error');
+    } finally {
+      setFetchingReplies(false);
+      setFetchProgress('');
+    }
   };
 
   const handleAISummarize = async () => {
     setPolishing(true);
     try {
-      if (shiftMeta.geminiApiKey.trim()) {
-        const prompt = `Rewrite this daily customer support shift handover into concise, executive prose sentences grouped under "1. Ticket Updates:" and "2. Important Activities:" (no raw email text, no HTML, no dumping every individual ticket number unless escalated to Tech). Keep all numbers accurate:\n\n${reportDraft}`;
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(
-            shiftMeta.geminiApiKey.trim()
-          )}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }]
-            })
-          }
-        );
+      const reportDateLabel = formatHumanDateInTZ(
+        bounds.startKey ? `${bounds.startKey}T12:00:00Z` : new Date(),
+        timeZone
+      );
+      const engEntries = modifiedEntries.filter(({ ticket: t }) => isTechBucketTicket(t));
+
+      const datedTasks = outlookTasks.filter((ot) => {
+        if (!ot.includeInHandover) return false;
+        if (agentFilter !== 'ALL' && !agentNamesMatch(ot.assignedAgent, agentFilter)) return false;
+        return isKeyInRange(toDateKeyInTZ(ot.receivedAt, timeZone), bounds.startKey, bounds.endKey);
+      });
+      const activityLines = [
+        ...datedTasks.map((ot) => cleanEmailBodyText(sanitizePlainText(ot.taskSummary || ot.subject))),
+        ...shiftMeta.importantNotes
+          .split('\n')
+          .map((l) => l.replace(/^[-*]\s*/, '').trim())
+          .filter(Boolean)
+      ];
+      const pendingLines = tickets
+        .filter((t) => {
+          if (agentFilter !== 'ALL' && !agentNamesMatch(t.assignee, agentFilter)) return false;
+          return isInProgressWithSupport(t) || isImportantWaitingTicket(t) || (isTechBucketTicket(t) && t.status !== 'Solved' && t.status !== 'Closed');
+        })
+        .map((t) => `#${t.ticketNumber} (${formatOrgPrefixedTitle(t)}): ${t.nextAction || t.rawStatus}`);
+
+      const prompt = buildGeminiHandoverPrompt({
+        modifiedEntries,
+        engEntries,
+        activityLines,
+        pendingLines,
+        reportDateLabel,
+        agentLabel: handoverScope === 'AGENT' ? selectedAgent : '',
+        loginTime: shiftMeta.loginTime,
+        logoutTime: shiftMeta.logoutTime,
+        styleMode: shiftMeta.styleMode
+      });
+
+      if (serverAiAvailable) {
+        const res = await fetch('/api/ai/summarize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt })
+        });
         if (res.ok) {
           const data = await res.json();
-          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (text) {
-            setReportDraft(sanitizePlainText(text));
-            showToast('AI summarized handover report');
+          if (data?.text) {
+            setReportDraft(sanitizePlainText(data.text));
+            showToast('AI wrote shift handover matching your team style!');
             return;
           }
         }
       }
 
-      const condensed = buildHandoverReport({
+      if (shiftMeta.geminiApiKey.trim()) {
+        const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+        for (const model of models) {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+              shiftMeta.geminiApiKey.trim()
+            )}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: { temperature: 0.2 }
+              })
+            }
+          );
+          if (res.ok) {
+            const data = await res.json();
+            const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (text) {
+              setReportDraft(sanitizePlainText(text));
+              showToast('AI wrote shift handover matching your team style!');
+              return;
+            }
+          }
+        }
+      }
+
+      const built = buildHandoverReport({
         tickets,
         outlookTasks,
         bounds,
@@ -2088,10 +2631,11 @@ function DailyHandoverView({
         selectedAgent,
         loginTime: shiftMeta.loginTime,
         logoutTime: shiftMeta.logoutTime,
-        importantNotes: shiftMeta.importantNotes
+        importantNotes: shiftMeta.importantNotes,
+        styleMode: shiftMeta.styleMode
       });
-      setReportDraft(condensed);
-      showToast('Condensed summary into executive shift handover format');
+      setReportDraft(built);
+      showToast('Built ticket-specific handover summary (add GEMINI_API_KEY in Railway for AI polish)');
     } finally {
       setPolishing(false);
     }
@@ -2099,16 +2643,57 @@ function DailyHandoverView({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold text-slate-900">Daily Work Report / Shift Handover</h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-              Total Synced: {tickets.length} · Modified Today: {modifiedCount}
+      {hasOnlyDemoTickets && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+            <span>
+              Showing <strong>3 demo sample tickets</strong>. Sync your live BoldDesk tickets in <strong>Integrations</strong> to generate real per-agent handovers.
             </span>
           </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onGoIntegrations}
+              className="px-3 py-1 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700"
+            >
+              Connect BoldDesk
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTickets([]);
+                showToast('Cleared demo preview tickets');
+              }}
+              className="px-3 py-1 rounded-lg border border-amber-300 bg-white text-amber-900 font-semibold hover:bg-amber-100"
+            >
+              Clear Demo Data
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-bold text-slate-900">Daily Work Report / Shift Handover</h1>
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+              Modified Today: {modifiedCount}
+            </span>
+            {modifiedCount > 0 && (
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
+                  detailsLoadedCount === modifiedCount
+                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                    : 'bg-amber-50 text-amber-700 border-amber-200'
+                }`}
+              >
+                Replies Loaded: {detailsLoadedCount}/{modifiedCount}
+              </span>
+            )}
+          </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Includes only tickets where an agent <strong>replied</strong> or <strong>changed status</strong> on {bounds.label}.
+            Summarizes only the actual tickets, replies, and activities for <strong>{handoverScope === 'AGENT' ? selectedAgent : 'All Agents'}</strong> on {bounds.label}.
           </p>
         </div>
 
@@ -2133,7 +2718,7 @@ function DailyHandoverView({
         </div>
       </div>
 
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
         <div>
           <label className="block text-[11px] font-semibold text-slate-600 mb-1">Report Scope</label>
           <select
@@ -2141,7 +2726,7 @@ function DailyHandoverView({
             onChange={(e) => setHandoverScope(e.target.value)}
             className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs bg-white font-medium"
           >
-            <option value="TEAM">All Agents (Team Handover)</option>
+            <option value="TEAM">All Agents (Team)</option>
             <option value="AGENT">Individual Agent</option>
           </select>
         </div>
@@ -2163,13 +2748,15 @@ function DailyHandoverView({
           </div>
         ) : (
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Teams Target Group</label>
-            <input
-              type="text"
-              readOnly
-              value={`${teamsConfig.targetGroupName || 'Testing'} (Entra ID / Graph API)`}
-              className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs bg-slate-50 text-slate-600"
-            />
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Report Style</label>
+            <select
+              value={shiftMeta.styleMode}
+              onChange={(e) => setShiftMeta((p) => ({ ...p, styleMode: e.target.value }))}
+              className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs bg-white font-medium"
+            >
+              <option value="detailed">Detailed (Nested Bullets)</option>
+              <option value="compact">Compact (1-Line Per Ticket)</option>
+            </select>
           </div>
         )}
 
@@ -2185,9 +2772,7 @@ function DailyHandoverView({
         </div>
 
         <div>
-          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-            Log out Time (Manual Input)
-          </label>
+          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Log out Time</label>
           <input
             type="text"
             value={shiftMeta.logoutTime}
@@ -2197,36 +2782,69 @@ function DailyHandoverView({
           />
         </div>
 
-        <div className="flex items-end gap-2">
+        <div className="flex items-end">
+          <button
+            type="button"
+            onClick={handleFetchRepliesForShift}
+            disabled={fetchingReplies || !apiConfig.apiKey.trim()}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 text-xs font-bold hover:bg-indigo-100 disabled:opacity-50"
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            {fetchingReplies ? 'Fetching...' : 'Fetch Replies'}
+          </button>
+        </div>
+
+        <div className="flex items-end gap-1.5">
           <button
             onClick={regenerateReport}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
+            className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-semibold hover:bg-slate-900"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            Generate
+            Rebuild
           </button>
           <button
             onClick={handleAISummarize}
             disabled={polishing}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 text-white text-xs font-semibold hover:bg-violet-700 disabled:opacity-50"
+            className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-600 text-white text-xs font-semibold hover:bg-violet-700 disabled:opacity-50"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            {polishing ? 'Working...' : 'AI Summarize'}
+            {polishing ? '...' : 'AI Write'}
           </button>
         </div>
       </div>
 
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
-        <label className="block text-xs font-bold text-slate-700 mb-1">
-          Additional Important Activities / Team Notes (Optional — appended to Section 2)
-        </label>
-        <input
-          type="text"
-          value={shiftMeta.importantNotes}
-          onChange={(e) => setShiftMeta((p) => ({ ...p, importantNotes: e.target.value }))}
-          placeholder="e.g. Circulated Asyad test clone guide to weekend shift; shared L1 auth troubleshooting clarification..."
-          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
-        />
+      {fetchProgress && (
+        <div className="px-4 py-2 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-800">
+          {fetchProgress}
+        </div>
+      )}
+
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm grid grid-cols-1 lg:grid-cols-4 gap-3 items-end">
+        <div className={handoverScope === 'AGENT' ? 'lg:col-span-3' : 'lg:col-span-4'}>
+          <label className="block text-xs font-bold text-slate-700 mb-1">
+            Today's Extra Activities / Notes (Optional — only appears if you type something here)
+          </label>
+          <input
+            type="text"
+            value={shiftMeta.importantNotes}
+            onChange={(e) => setShiftMeta((p) => ({ ...p, importantNotes: e.target.value }))}
+            placeholder="Leave blank if none, or add e.g. Coordinated troubleshooting call with candidate..."
+            className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
+          />
+        </div>
+        {handoverScope === 'AGENT' && (
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Report Style</label>
+            <select
+              value={shiftMeta.styleMode}
+              onChange={(e) => setShiftMeta((p) => ({ ...p, styleMode: e.target.value }))}
+              className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-medium"
+            >
+              <option value="detailed">Detailed (Nested Bullets)</option>
+              <option value="compact">Compact (1-Line Per Ticket)</option>
+            </select>
+          </div>
+        )}
       </div>
 
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
@@ -2310,11 +2928,10 @@ function DailyHandoverView({
         <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-xs font-bold text-slate-800">
-              Ticket Summary Breakdown Included in Handover ({modifiedCount} Tickets)
+              Source Tickets &amp; Replies Used in This Handover ({modifiedCount})
             </h2>
             <p className="text-[11px] text-slate-500">
-              Paginated at {SUMMARY_PAGE_SIZE} tickets per page ({summaryTotalPages}{' '}
-              {summaryTotalPages === 1 ? 'page' : 'pages'})
+              Each ticket's actual subject, description, and today's agent replies power the summary above.
             </p>
           </div>
           <span className="text-xs font-semibold text-slate-600">
@@ -2323,30 +2940,48 @@ function DailyHandoverView({
         </div>
 
         <div className="divide-y divide-slate-100">
-          {paginatedSummaryEntries.map(({ ticket: t, mod }) => (
-            <div key={t.id} className="p-4 hover:bg-slate-50/70 transition space-y-1">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-bold text-slate-900">
-                  <span className="text-indigo-600 mr-1.5">#{t.ticketNumber}</span>
-                  {t.subject}
+          {paginatedSummaryEntries.map(({ ticket: t, mod }) => {
+            const latestReply =
+              mod.todayAgentMessages[mod.todayAgentMessages.length - 1]?.body ||
+              mod.todayPrivateNotes[mod.todayPrivateNotes.length - 1]?.body ||
+              '';
+            return (
+              <div key={t.id} className="p-4 hover:bg-slate-50/70 transition space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-slate-900">
+                    <span className="text-indigo-600 mr-1.5">#{t.ticketNumber}</span>
+                    {formatOrgPrefixedTitle(t)}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      {mod.modifier}: {mod.actions.join(' & ')}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700">
+                      {t.rawStatus || t.status}
+                    </span>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    {mod.modifier}: {mod.actions.join(' & ')}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700">
-                    {t.rawStatus || t.status}
-                  </span>
-                </div>
+                {t.description && (
+                  <p className="text-xs text-slate-600 leading-relaxed line-clamp-2">
+                    <strong>Issue:</strong> {stripEmailBoilerplate(t.description)}
+                  </p>
+                )}
+                {latestReply ? (
+                  <p className="text-xs text-indigo-900 bg-indigo-50/60 border border-indigo-100 rounded-lg px-3 py-1.5 leading-relaxed line-clamp-3">
+                    <strong>Latest Reply Today:</strong> {stripEmailBoilerplate(latestReply)}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-amber-700">
+                    No reply text loaded yet — click <strong>Fetch Replies</strong> above to pull full BoldDesk thread details.
+                  </p>
+                )}
               </div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                {sanitizePlainText(t.description || t.subject)}
-              </p>
-            </div>
-          ))}
+            );
+          })}
           {paginatedSummaryEntries.length === 0 && (
             <div className="p-6 text-center text-xs text-slate-500">
-              No tickets were modified (replied or status changed) during {bounds.label}.
+              No tickets were modified (replied or status changed) by{' '}
+              {handoverScope === 'AGENT' ? selectedAgent : 'any agent'} during {bounds.label}.
             </div>
           )}
         </div>
@@ -2383,12 +3018,7 @@ function DailyHandoverView({
   );
 }
 
-// ============================================================================
-// TICKET DETAIL DRAWER
-// ============================================================================
-
 function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
-  const [status, setStatus] = useState(ticket.status);
   const [rawStatus, setRawStatus] = useState(ticket.rawStatus || ticket.status);
   const [assignee, setAssignee] = useState(ticket.assignee);
   const [description, setDescription] = useState(ticket.description || '');
@@ -2401,6 +3031,19 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
   const handleSave = () => {
     const nowIso = new Date().toISOString();
     const newHistory = [...(ticket.statusHistory || [])];
+    const newMessages = [...(ticket.messages || [])];
+
+    if (replyNote.trim()) {
+      newMessages.push({
+        id: `M-LOCAL-${Date.now()}`,
+        author: assignee || 'Suraj Khade',
+        isAgent: true,
+        isPrivate: false,
+        createdAt: nowIso,
+        body: replyNote.trim()
+      });
+    }
+
     if (replyNote.trim() || rawStatus !== ticket.rawStatus) {
       newHistory.push({
         fromStatus: ticket.rawStatus || ticket.status,
@@ -2421,8 +3064,10 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
       engineeringEscalated: engEscalated,
       engineeringStatus: engStatus,
       needsFollowUp,
+      detailsFetched: true,
       updatedAt: nowIso,
       lastAgentReplyAt: replyNote.trim() ? nowIso : ticket.lastAgentReplyAt,
+      messages: newMessages,
       statusHistory: newHistory
     });
   };
@@ -2456,6 +3101,39 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
             />
           </div>
 
+          {ticket.messages?.length > 0 && (
+            <div className="space-y-2">
+              <label className="block text-[11px] font-semibold text-slate-600">
+                Fetched Thread Messages ({ticket.messages.length})
+              </label>
+              <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                {ticket.messages.map((m) => (
+                  <div
+                    key={m.id}
+                    className={`p-2.5 rounded-lg border text-[11px] ${
+                      m.isPrivate
+                        ? 'bg-amber-50 border-amber-200'
+                        : m.isAgent
+                        ? 'bg-indigo-50 border-indigo-200'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="font-bold text-slate-700 mb-0.5">
+                      {m.author || (m.isAgent ? 'Agent' : 'Customer')}{' '}
+                      {m.isPrivate && <span className="text-amber-700">(Internal Note)</span>} ·{' '}
+                      <span className="font-normal text-slate-500">
+                        {formatDateTimeInTZ(m.createdAt, timeZone)}
+                      </span>
+                    </div>
+                    <div className="text-slate-700 whitespace-pre-wrap">
+                      {stripEmailBoilerplate(m.body).slice(0, 420)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -2463,10 +3141,7 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
               </label>
               <select
                 value={rawStatus}
-                onChange={(e) => {
-                  setRawStatus(e.target.value);
-                  setStatus(normalizeStatus(e.target.value));
-                }}
+                onChange={(e) => setRawStatus(e.target.value)}
                 className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-semibold"
               >
                 <option value="InProgress with Support">InProgress with Support</option>
@@ -2489,13 +3164,13 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
 
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-              Log Agent Reply / Update Note (Marks ticket as Modified Today)
+              Add Agent Reply / Update Note (Included directly in today's handover)
             </label>
             <textarea
               rows={2}
               value={replyNote}
               onChange={(e) => setReplyNote(e.target.value)}
-              placeholder="e.g. Replied to client with assessment log findings..."
+              placeholder="e.g. Verified assessment logs and shared findings with recruiter..."
               className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
             />
           </div>
@@ -2520,7 +3195,7 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
                 onChange={(e) => setNeedsFollowUp(e.target.checked)}
                 className="rounded border-amber-300"
               />
-              Important / Needs Follow-up in Handover
+              Include in Pending Follow-ups section
             </label>
           </div>
 
@@ -2532,14 +3207,14 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
                 onChange={(e) => setEngEscalated(e.target.checked)}
                 className="rounded border-slate-300"
               />
-              Pushed to Tech / Engineering Bucket
+              Mark as Engineering Raised
             </label>
             {engEscalated && (
               <input
                 type="text"
                 value={engStatus}
                 onChange={(e) => setEngStatus(e.target.value)}
-                placeholder="Reason pushed / Tech status"
+                placeholder="e.g. Engineering email sent; investigation pending."
                 className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs bg-white"
               />
             )}
@@ -2565,15 +3240,10 @@ function TicketDetailDrawer({ ticket, timeZone, onClose, onSave }) {
   );
 }
 
-// ============================================================================
-// TEAMS HANDOVER TRIGGER MODAL
-// ============================================================================
-
 function TeamsTriggerModal({
   reportText,
   scope,
   bounds,
-  analytics,
   teamsConfig,
   setTeamsConfig,
   onSendOutlookBridge,
@@ -2670,25 +3340,6 @@ function TeamsTriggerModal({
         </div>
 
         <div className="p-6 overflow-y-auto space-y-4">
-          <div className="grid grid-cols-3 gap-3 text-center">
-            <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-100">
-              <div className="text-lg font-extrabold text-indigo-700">
-                {analytics.inProgressSupportCount}
-              </div>
-              <div className="text-[11px] font-semibold text-indigo-900">Pending Support</div>
-            </div>
-            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-100">
-              <div className="text-lg font-extrabold text-emerald-700">
-                {analytics.modifiedTodayCount}
-              </div>
-              <div className="text-[11px] font-semibold text-emerald-900">Modified Today</div>
-            </div>
-            <div className="p-3 rounded-xl bg-slate-100 border border-slate-200">
-              <div className="text-lg font-extrabold text-slate-800">{analytics.totalTickets}</div>
-              <div className="text-[11px] font-semibold text-slate-600">Total Synced</div>
-            </div>
-          </div>
-
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -2734,7 +3385,7 @@ function TeamsTriggerModal({
             <div className="text-[11px] font-bold text-slate-600 mb-1">
               Message Preview (Exact Plain Text)
             </div>
-            <pre className="whitespace-pre-wrap font-mono text-[11px] text-slate-800 max-h-56 overflow-y-auto">
+            <pre className="whitespace-pre-wrap font-mono text-[11px] text-slate-800 max-h-64 overflow-y-auto">
               {reportText}
             </pre>
           </div>
@@ -2757,7 +3408,7 @@ function TeamsTriggerModal({
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700"
               >
-                <Mail className="w-3.5 h-3.5" /> Fallback to Working Outlook → Teams Bridge
+                <Mail className="w-3.5 h-3.5" /> Fallback to Outlook → Teams Bridge
               </button>
             </div>
           )}
@@ -2808,10 +3459,6 @@ function TeamsTriggerModal({
     </div>
   );
 }
-
-// ============================================================================
-// OUTLOOK CUSTOMER TASKS VIEW
-// ============================================================================
 
 function OutlookTasksView({
   outlookTasks,
@@ -2867,10 +3514,10 @@ function OutlookTasksView({
       includeInHandover: true
     });
     setShowAddForm(false);
-    showToast('Added customer task');
+    showToast('Added activity for today');
   };
 
-  const handleOutlookCsvImport = (e) => {
+  const handleCsvImport = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
@@ -2888,7 +3535,7 @@ function OutlookTasksView({
 
       const imported = rows.slice(1).map((r, idx) => ({
         id: `OT-CSV-${Date.now()}-${idx}`,
-        subject: r[subjIdx >= 0 ? subjIdx : 0] || `Email Task #${idx + 1}`,
+        subject: r[subjIdx >= 0 ? subjIdx : 0] || `Activity #${idx + 1}`,
         senderName: r[fromIdx >= 0 ? fromIdx : 1] || 'Sender',
         organization: 'Client',
         receivedAt: new Date().toISOString(),
@@ -2896,7 +3543,7 @@ function OutlookTasksView({
         status: 'Pending',
         linkedTicket: '',
         taskSummary: (r[bodyIdx >= 0 ? bodyIdx : 0] || r[0] || '').slice(0, 240),
-        nextAction: 'Review and follow up on customer email',
+        nextAction: 'Follow up on activity',
         includeInHandover: true
       }));
 
@@ -2912,10 +3559,10 @@ function OutlookTasksView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-900">
-            Customer Tasks ({outlookConfig.folderName || 'Customer Tasks'})
+            Important Activities &amp; Tasks ({outlookConfig.folderName || 'Customer Tasks'})
           </h1>
           <p className="text-xs text-slate-500">
-            Checked items are automatically included in Section 2 (Important Activities) of your Daily Handover.
+            Only activities created on the selected handover date appear in that day's report. No hardcoded tasks are ever injected.
           </p>
         </div>
 
@@ -2924,7 +3571,7 @@ function OutlookTasksView({
             ref={fileInputRef}
             type="file"
             accept=".csv"
-            onChange={handleOutlookCsvImport}
+            onChange={handleCsvImport}
             className="hidden"
           />
           <button
@@ -2939,7 +3586,7 @@ function OutlookTasksView({
             onClick={() => setShowAddForm((s) => !s)}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 shadow-sm"
           >
-            <Plus className="w-3.5 h-3.5" /> Add Customer Task
+            <Plus className="w-3.5 h-3.5" /> Add Activity
           </button>
         </div>
       </div>
@@ -2950,7 +3597,7 @@ function OutlookTasksView({
           className="bg-white rounded-2xl border border-indigo-200 p-5 shadow-sm space-y-3"
         >
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-slate-900">New Customer Task</h2>
+            <h2 className="text-sm font-bold text-slate-900">New Shift Activity / Task</h2>
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
@@ -2963,14 +3610,14 @@ function OutlookTasksView({
             <input
               type="text"
               required
-              placeholder="Task / Email Subject *"
+              placeholder="Activity / Email Subject *"
               value={form.subject}
               onChange={(e) => setForm((p) => ({ ...p, subject: e.target.value }))}
               className="border border-slate-300 rounded-lg px-3 py-2 text-xs"
             />
             <input
               type="text"
-              placeholder="Sender Name / Email"
+              placeholder="Sender / Collaborator"
               value={form.senderName}
               onChange={(e) => setForm((p) => ({ ...p, senderName: e.target.value }))}
               className="border border-slate-300 rounded-lg px-3 py-2 text-xs"
@@ -3006,7 +3653,7 @@ function OutlookTasksView({
             </select>
             <input
               type="text"
-              placeholder="Linked BoldDesk Ticket # (Optional)"
+              placeholder="Linked Ticket # (Optional)"
               value={form.linkedTicket}
               onChange={(e) => setForm((p) => ({ ...p, linkedTicket: e.target.value }))}
               className="border border-slate-300 rounded-lg px-3 py-2 text-xs"
@@ -3014,7 +3661,7 @@ function OutlookTasksView({
           </div>
           <textarea
             rows={2}
-            placeholder="Task summary (appears in Important Activities)..."
+            placeholder="Activity summary..."
             value={form.taskSummary}
             onChange={(e) => setForm((p) => ({ ...p, taskSummary: e.target.value }))}
             className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
@@ -3038,7 +3685,7 @@ function OutlookTasksView({
               type="submit"
               className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
             >
-              Save Task
+              Save Activity
             </button>
           </div>
         </form>
@@ -3050,7 +3697,7 @@ function OutlookTasksView({
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search tasks by subject, sender, organization, or agent..."
+          placeholder="Search activities by subject, sender, organization, or agent..."
           className="w-full text-xs focus:outline-none"
         />
       </div>
@@ -3086,12 +3733,13 @@ function OutlookTasksView({
                   </span>
                 )}
                 <span className="text-[11px] text-slate-400">
-                  From: {task.senderName} ({task.organization})
+                  {task.senderName ? `From: ${task.senderName}` : ''}{' '}
+                  {task.organization ? `(${task.organization})` : ''}
                 </span>
               </div>
 
               <div className="text-sm font-bold text-slate-900">{task.subject}</div>
-              <p className="text-xs text-slate-600">{task.taskSummary}</p>
+              {task.taskSummary && <p className="text-xs text-slate-600">{task.taskSummary}</p>}
               {task.nextAction && (
                 <div className="text-[11px] text-amber-700 font-medium">
                   Next Action: {task.nextAction}
@@ -3142,7 +3790,7 @@ function OutlookTasksView({
                 type="button"
                 onClick={() => {
                   setOutlookTasks((prev) => prev.filter((item) => item.id !== task.id));
-                  showToast('Removed task');
+                  showToast('Removed activity');
                 }}
                 className="text-slate-400 hover:text-rose-600 p-1"
                 title="Delete Task"
@@ -3154,17 +3802,13 @@ function OutlookTasksView({
         ))}
         {filteredTasks.length === 0 && (
           <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">
-            No customer tasks found. Add one manually or import from CSV.
+            No extra shift activities added yet. Click <strong>Add Activity</strong> only when you have non-ticket work to include in today's handover.
           </div>
         )}
       </div>
     </div>
   );
 }
-
-// ============================================================================
-// REPORT HISTORY & TEAMS DISPATCH LOG VIEW
-// ============================================================================
 
 function ReportHistoryView({ reportHistory, setReportHistory, syncLogs, showToast }) {
   const [selectedId, setSelectedId] = useState(reportHistory[0]?.id || null);
@@ -3295,10 +3939,6 @@ function ReportHistoryView({ reportHistory, setReportHistory, syncLogs, showToas
   );
 }
 
-// ============================================================================
-// IMPORT DATA VIEW
-// ============================================================================
-
 function ImportDataView({ setTickets, showToast, onComplete }) {
   const [previewRows, setPreviewRows] = useState([]);
   const [headers, setHeaders] = useState([]);
@@ -3355,7 +3995,7 @@ function ImportDataView({ setTickets, showToast, onComplete }) {
         rawStatus,
         priority: 'Normal',
         assignee,
-        requester: 'client@imocha.io',
+        requester: '',
         createdAt: updatedAt,
         updatedAt,
         lastAgentReplyAt: updatedAt,
@@ -3363,7 +4003,9 @@ function ImportDataView({ setTickets, showToast, onComplete }) {
         resolvedBy: normStatus === 'Solved' || normStatus === 'Closed' ? assignee : null,
         engineeringEscalated: String(rawStatus).toLowerCase().includes('eng'),
         engineeringStatus: 'Pending from Engineering team.',
-        description: row[descIdx] || row[subjIdx] || 'Imported from BoldDesk CSV',
+        detailsFetched: true,
+        description: row[descIdx] || row[subjIdx] || '',
+        messages: [],
         l1Investigation: [],
         nextAction:
           normStatus === 'Solved' || normStatus === 'Closed'
@@ -3375,7 +4017,7 @@ function ImportDataView({ setTickets, showToast, onComplete }) {
             toStatus: rawStatus,
             changedBy: assignee,
             changedAt: updatedAt,
-            note: 'Imported ticket activity'
+            note: ''
           }
         ],
         auditTrail: []
@@ -3396,7 +4038,7 @@ function ImportDataView({ setTickets, showToast, onComplete }) {
   const downloadTemplate = () => {
     const csv = [
       'Ticket ID,Subject,Organization,Status,Assignee,Updated At,Description',
-      '47101,Assessment Access Issue - UNICEF,UNICEF,InProgress with Support,Suraj Khade,2026-12-11T11:30:00Z,Granted assessment access and verified score report visibility.'
+      '47101,Assessment Access Issue - UNICEF,UNICEF,InProgress with Support,Suraj Khade,2026-12-17T11:30:00Z,Granted assessment access and verified score report visibility.'
     ].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -3466,10 +4108,6 @@ function ImportDataView({ setTickets, showToast, onComplete }) {
   );
 }
 
-// ============================================================================
-// INTEGRATIONS VIEW
-// ============================================================================
-
 function IntegrationsView({
   timeZone,
   setTimeZone,
@@ -3480,11 +4118,17 @@ function IntegrationsView({
   setTeamsConfig,
   outlookConfig,
   setOutlookConfig,
+  shiftMeta,
+  setShiftMeta,
+  serverAiAvailable,
+  bounds,
   onTestOutlookBridge,
   showToast
 }) {
   const [syncingBoldDesk, setSyncingBoldDesk] = useState(false);
+  const [syncProgress, setSyncProgress] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [corsNotice, setCorsNotice] = useState(false);
   const [loadingGroups, setLoadingGroups] = useState(false);
   const [graphChats, setGraphChats] = useState([]);
@@ -3498,6 +4142,7 @@ function IntegrationsView({
     }
 
     setSyncingBoldDesk(true);
+    setSyncProgress('Fetching ticket list from BoldDesk...');
     setCorsNotice(false);
     setApiConfig((p) => ({ ...p, lastError: '' }));
 
@@ -3557,11 +4202,35 @@ function IntegrationsView({
       if (testOnly) {
         showToast('BoldDesk API connection verified!');
       } else {
-        const allSynced = Array.from(collected.values());
+        let allSynced = Array.from(collected.values());
+        const cutoffMs = Date.now() - 48 * 3600 * 1000;
+        const recentTicketNums = allSynced
+          .filter((t) => {
+            const updKey = toDateKeyInTZ(t.updatedAt, timeZone);
+            const updMs = new Date(t.updatedAt || 0).getTime();
+            return isKeyInRange(updKey, bounds.startKey, bounds.endKey) || updMs >= cutoffMs;
+          })
+          .sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0))
+          .slice(0, 40)
+          .map((t) => t.ticketNumber);
+
+        if (recentTicketNums.length > 0) {
+          allSynced = await enrichTicketsWithDetailsAndMessages({
+            ticketsList: allSynced,
+            targetTicketNumbers: recentTicketNums,
+            baseUrl: cleanBase,
+            apiKey: key,
+            proxyUrl: apiConfig.proxyUrl,
+            onProgress: setSyncProgress
+          });
+        }
+
         if (allSynced.length > 0) {
           setTickets(allSynced);
         }
-        showToast(`Synced ${allSynced.length} tickets from BoldDesk (${Math.ceil(allSynced.length / 20)} pages of 20)`);
+        showToast(
+          `Synced ${allSynced.length} tickets & pulled replies for ${recentTicketNums.length} active tickets!`
+        );
       }
     } catch (err) {
       const msg = err?.message || 'Failed to connect to BoldDesk API';
@@ -3572,6 +4241,7 @@ function IntegrationsView({
       showToast(msg, 'error');
     } finally {
       setSyncingBoldDesk(false);
+      setSyncProgress('');
     }
   };
 
@@ -3604,24 +4274,21 @@ function IntegrationsView({
     }
   };
 
-  const proxySnippet = `const http=require('http'),https=require('https');http.createServer((req,res)=>{res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Headers','*');if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}const target=new URL(req.url,'http://localhost').searchParams.get('url');if(!target){res.writeHead(400);return res.end('Missing url');}https.get(target,{headers:{'x-api-key':req.headers['x-api-key']||''}},r=>{res.writeHead(r.statusCode,{'Content-Type':'application/json','Access-Control-Allow-Origin':'*'});r.pipe(res);});}).listen(4000,()=>console.log('CORS Proxy on http://localhost:4000'));`;
-
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-bold text-slate-900">Integrations &amp; Live Connections</h1>
+        <h1 className="text-xl font-bold text-slate-900">Integrations &amp; AI Settings</h1>
         <p className="text-xs text-slate-500">
-          All credentials and settings persist automatically in your browser across tab switches and reloads.
+          Settings persist in your browser. For team-wide AI summaries and Entra ID SSO, set secrets in Railway Variables.
         </p>
       </div>
 
-      {/* 1. Direct BoldDesk API */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-bold text-slate-900">Direct BoldDesk API</h2>
             <p className="text-xs text-slate-500">
-              Syncs a minimum of 200 tickets automatically across paginated API calls.
+              Syncs 200+ tickets AND automatically fetches full public replies, internal notes, and histories for active shift tickets.
             </p>
           </div>
           <span
@@ -3650,9 +4317,7 @@ function IntegrationsView({
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              API Key
-            </label>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">API Key</label>
             <div className="flex gap-2">
               <input
                 type={showApiKey ? 'text' : 'password'}
@@ -3673,7 +4338,7 @@ function IntegrationsView({
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Minimum Tickets to Sync (20 per page in Tickets tab)
+              Minimum Tickets to Sync
             </label>
             <select
               value={apiConfig.minTickets}
@@ -3690,35 +4355,29 @@ function IntegrationsView({
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">
-              CORS / Railway Proxy URL (Optional — use your Railway URL if CORS blocks)
+              CORS / Railway Proxy URL (Paste your live Railway URL)
             </label>
             <input
               type="text"
               value={apiConfig.proxyUrl}
               onChange={(e) => setApiConfig((p) => ({ ...p, proxyUrl: e.target.value }))}
-              placeholder="Leave blank or https://<your-domain>.up.railway.app"
+              placeholder="https://<your-domain>.up.railway.app"
               className="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs"
             />
           </div>
         </div>
 
+        {syncProgress && (
+          <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-800">
+            {syncProgress}
+          </div>
+        )}
+
         {apiConfig.lastError && (
-          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-2">
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
             <div className="font-bold">Connection Notice: {apiConfig.lastError}</div>
             {corsNotice && (
-              <div className="flex flex-wrap items-center gap-2">
-                <span>Browser blocked direct cross-origin request. Use your Railway URL as proxy or run local proxy:</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    copyToClipboard(proxySnippet);
-                    showToast('Copied local proxy.js code to clipboard');
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-semibold"
-                >
-                  Copy proxy.js
-                </button>
-              </div>
+              <div>Tip: Paste your live Railway site URL into <strong>CORS / Railway Proxy URL</strong> above to route BoldDesk calls via <code className="bg-amber-100 px-1 rounded">/proxy</code>.</div>
             )}
           </div>
         )}
@@ -3730,7 +4389,7 @@ function IntegrationsView({
             disabled={syncingBoldDesk}
             className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-50"
           >
-            {syncingBoldDesk ? 'Syncing Tickets...' : `Sync Now (${apiConfig.minTickets}+ Tickets)`}
+            {syncingBoldDesk ? 'Syncing Tickets & Replies...' : `Sync Now (${apiConfig.minTickets}+ Tickets)`}
           </button>
           <button
             type="button"
@@ -3758,7 +4417,55 @@ function IntegrationsView({
         </div>
       </div>
 
-      {/* 2. Microsoft Teams — Live Group Integration */}
+      <div className="bg-white rounded-2xl border border-violet-200 p-6 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              AI Handover Writer (Gemini — Optional)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Even without AI, the app builds unique ticket-by-ticket updates from real replies. Adding Gemini polishes phrasing to match your manual examples.
+            </p>
+          </div>
+          <span
+            className={`px-3 py-1 rounded-full text-xs font-bold ${
+              serverAiAvailable || shiftMeta.geminiApiKey.trim()
+                ? 'bg-violet-50 text-violet-700 border border-violet-200'
+                : 'bg-slate-100 text-slate-600 border border-slate-200'
+            }`}
+          >
+            {serverAiAvailable ? 'RAILWAY ENV ACTIVE' : shiftMeta.geminiApiKey.trim() ? 'BROWSER KEY SET' : 'USING RULE ENGINE'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Personal Gemini API Key (Leave blank if GEMINI_API_KEY is set on Railway)
+            </label>
+            <div className="flex gap-2">
+              <input
+                type={showGeminiKey ? 'text' : 'password'}
+                value={shiftMeta.geminiApiKey}
+                onChange={(e) => setShiftMeta((p) => ({ ...p, geminiApiKey: e.target.value }))}
+                placeholder="AIza..."
+                className="flex-1 border border-slate-300 rounded-xl px-3 py-2 text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => setShowGeminiKey((s) => !s)}
+                className="px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-600"
+              >
+                {showGeminiKey ? 'Hide' : 'Show'}
+              </button>
+            </div>
+          </div>
+          <div className="text-[11px] text-slate-600 bg-violet-50/70 border border-violet-100 rounded-xl p-3">
+            <strong>Best Setup for Teams:</strong> Add <code className="font-mono bg-violet-100 px-1 rounded">GEMINI_API_KEY</code> in <strong>Railway → Variables</strong> so every agent can click <strong>AI Write</strong> with zero local setup.
+          </div>
+        </div>
+      </div>
+
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -3942,7 +4649,7 @@ function IntegrationsView({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Optional Direct Bearer Token (Only for Local Testing)
+                  Optional Direct Bearer Token (Local Testing Only)
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -4009,26 +4716,11 @@ function IntegrationsView({
         </div>
       </div>
 
-      {/* 3. Customer Tasks Configuration */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-bold text-slate-900">
-              Customer Tasks &amp; Side Activities
-            </h2>
-            <p className="text-xs text-slate-500">
-              Track customer tasks in BoldDesk or add them in the Outlook Tasks tab (no Mail.Read permission needed).
-            </p>
-          </div>
-          <span className="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200">
-            NO MAIL.READ REQUIRED
-          </span>
-        </div>
-
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Reference Category Label
+              Activities Tab Label
             </label>
             <input
               type="text"

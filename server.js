@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '2mb' }));
 app.use(cookieParser(process.env.SESSION_SECRET || 'support-handover-secret'));
 
 const {
@@ -16,6 +16,7 @@ const {
   AZURE_CLIENT_SECRET,
   AZURE_REDIRECT_URI,
   TEAMS_CHAT_ID,
+  GEMINI_API_KEY,
   PORT = 3000
 } = process.env;
 
@@ -181,7 +182,52 @@ app.post('/api/teams/send', async (req, res) => {
   }
 });
 
-// 5. Optional Safe BoldDesk Proxy for Browser CORS Avoidance
+// 5. Optional Gemini AI Handover Summarizer (uses GEMINI_API_KEY env var on Railway)
+app.get('/api/ai/status', (_req, res) => {
+  res.json({ configured: Boolean(GEMINI_API_KEY) });
+});
+
+app.post('/api/ai/summarize', async (req, res) => {
+  try {
+    if (!GEMINI_API_KEY) {
+      return res.status(400).json({ error: 'GEMINI_API_KEY not configured on Railway.' });
+    }
+    const prompt = String(req.body?.prompt || '').trim();
+    if (!prompt) {
+      return res.status(400).json({ error: 'Missing prompt.' });
+    }
+
+    const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    let lastError = 'Gemini API call failed';
+    for (const model of models) {
+      const aiRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+          GEMINI_API_KEY
+        )}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.2 }
+          })
+        }
+      );
+      if (aiRes.ok) {
+        const data = await aiRes.json();
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text) return res.json({ text });
+      } else {
+        lastError = `Gemini HTTP ${aiRes.status}`;
+      }
+    }
+    res.status(502).json({ error: lastError });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. Safe BoldDesk Proxy for Browser CORS Avoidance
 app.get('/proxy', async (req, res) => {
   try {
     const target = String(req.query.url || '');
